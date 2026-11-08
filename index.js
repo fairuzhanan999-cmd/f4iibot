@@ -1,11 +1,10 @@
-import baileys from "@whiskeysockets/baileys";
+import pkg from "@whiskeysockets/baileys";
+const makeWASocket = pkg.default;
+const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = pkg;
+
 import pino from "pino";
 import fs from "fs";
 import path from "path";
-
-// ==== AMBIL FUNGSI DARI DEFAULT OBJECT ====
-const makeWASocket = baileys.default;
-const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
 
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
@@ -56,13 +55,12 @@ async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
-  // Panggil makeWASocket
   const sock = makeWASocket({
     version,
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: ["Ubuntu", "Chrome", "20.0.04"],
+    browser: ["Ubuntu", "Chrome", "20.0.04"], // Sama kayak script lama lu
     keepAliveIntervalMs: 30000,
   });
 
@@ -71,6 +69,7 @@ async function startBot() {
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
 
+    // Logic pairing code yang persis kayak script lama lu
     if (connection === "connecting" && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
@@ -126,7 +125,6 @@ async function startBot() {
         return; 
       }
 
-      // Hapus Pesan
       await sock.sendMessage(groupId, {
         delete: {
           remoteJid: groupId,
