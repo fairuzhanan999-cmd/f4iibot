@@ -9,8 +9,8 @@ import fs from "fs";
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
 const WARN_FILE = "./warnings.json";
-// MASUKIN NOMOR WA LU DI SINI
-const PHONE_NUMBER = "18723532445"; // <--- GANTI NOMOR LU
+// NOMOR LU UDAH GUE MASUKIN DI SINI
+const PHONE_NUMBER = "18723532445"; 
 
 // ==== WARNING STORAGE ====
 let warnings = {};
@@ -59,7 +59,6 @@ async function startBot() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    // Tambahan biar lebih stabil di server
     browser: ["Ubuntu", "Chrome", "20.0.04"],
     keepAliveIntervalMs: 30000,
   });
@@ -70,17 +69,17 @@ async function startBot() {
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
 
-    // Logic buat minta Pairing Code pas koneksi nyambung tapi belum login
     if (connection === "connecting" && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
+          // Pake nomor dari config
           let code = await sock.requestPairingCode(PHONE_NUMBER);
           code = code?.match(/.{1,4}/g)?.join("-") || code;
           console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
         } catch (err) {
           console.log("Gagal minta pairing code:", err.message);
         }
-      }, 6000); // Nunggu 6 detik biar socket bener-bener siap
+      }, 6000); 
     }
 
     if (connection === "close") {
@@ -155,6 +154,4 @@ async function startBot() {
 
 startBot().catch((err) => {
   console.error("Fatal error:", err);
-  // Jangan langsung exit biar Railway ga nganggep crash terus-terusan
-  // process.exit(1); 
 });
