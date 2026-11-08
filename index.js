@@ -9,8 +9,8 @@ import fs from "fs";
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
 const WARN_FILE = "./warnings.json";
-// MASUKIN NOMOR WA LU DI SINI (pake format 62, tanpa + atau spasi)
-const PHONE_NUMBER = "18723532445"; // <--- GANTI INI BOS!
+// MASUKIN NOMOR WA LU DI SINI
+const PHONE_NUMBER = "18723532445"; // <--- GANTI NOMOR LU
 
 // ==== WARNING STORAGE ====
 let warnings = {};
@@ -58,44 +58,51 @@ async function startBot() {
     version,
     auth: state,
     logger: pino({ level: "silent" }),
-    printQRInTerminal: false, // Matiin QR
+    printQRInTerminal: false,
+    // Tambahan biar lebih stabil di server
+    browser: ["Ubuntu", "Chrome", "20.0.04"],
+    keepAliveIntervalMs: 30000,
   });
 
-  // ==== PAIRING CODE LOGIC ====
-  if (!sock.authState.creds.registered) {
-    setTimeout(async () => {
-      try {
-        // Minta kode pairing 8 digit
-        let code = await sock.requestPairingCode(PHONE_NUMBER);
-        code = code?.match(/.{1,4}/g)?.join("-") || code;
-        console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
-      } catch (err) {
-        console.log("Gagal minta pairing code:", err.message);
-      }
-    }, 3000); // Tunggu 3 detik biar koneksi siap
-  }
+  sock.ev.on("creds.update", saveCreds);
 
-  // ==== CONNECTION UPDATE ====
-  sock.ev.on("connection.update", (update) => {
+  // ==== CONNECTION UPDATE & PAIRING LOGIC ====
+  sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
 
+    // Logic buat minta Pairing Code pas koneksi nyambung tapi belum login
+    if (connection === "connecting" && !sock.authState.creds.registered) {
+      setTimeout(async () => {
+        try {
+          let code = await sock.requestPairingCode(PHONE_NUMBER);
+          code = code?.match(/.{1,4}/g)?.join("-") || code;
+          console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
+        } catch (err) {
+          console.log("Gagal minta pairing code:", err.message);
+        }
+      }, 6000); // Nunggu 6 detik biar socket bener-bener siap
+    }
+
     if (connection === "close") {
-      const shouldReconnect =
-        lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-      console.log("Koneksi putus. Reconnect:", shouldReconnect);
-      if (shouldReconnect) startBot();
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      
+      console.log(`Koneksi putus (Status: ${statusCode}). Reconnect: ${shouldReconnect}`);
+      
+      if (shouldReconnect) {
+        startBot();
+      } else {
+        console.log("Bot logout. Hapus folder auth_info dan pairing ulang.");
+      }
     } else if (connection === "open") {
       console.log("✅ Bot connected!");
     }
   });
 
-  sock.ev.on("creds.update", saveCreds);
-
   // ==== MESSAGE HANDLER ====
   sock.ev.on("messages.upsert", async (m) => {
     const msg = m.messages[0];
-    if (!msg.message) return;
-    if (msg.key.fromMe) return;
+    if (!msg.message || msg.key.fromMe) return;
 
     const groupId = msg.key.remoteJid;
     if (!groupId?.endsWith("@g.us")) return;
@@ -148,5 +155,6 @@ async function startBot() {
 
 startBot().catch((err) => {
   console.error("Fatal error:", err);
-  process.exit(1);
+  // Jangan langsung exit biar Railway ga nganggep crash terus-terusan
+  // process.exit(1); 
 });
