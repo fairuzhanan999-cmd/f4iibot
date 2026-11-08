@@ -13,7 +13,7 @@ const {
 } = baileys;
 
 // ================= CONFIG =================
-const PHONE_NUMBER = '6283155656347';
+const PHONE_NUMBER = '18723532445';
 const AUTH_DIR = process.env.AUTH_DIR || 'auth_info'; // di Railway: mount volume lalu set AUTH_DIR=/data/auth_info
 const WARN_LIMIT = 1;
 const LINK_REGEX = /(https?:\/\/|www\.)[^\s]+|\b[a-z0-9-]+\.(com|net|org|id|io|me|xyz|info|co|link|site|online|top|club|ly|gg)\b(\/[^\s]*)?|chat\.whatsapp\.com\/[A-Za-z0-9]+/i;
