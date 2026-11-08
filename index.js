@@ -6,27 +6,17 @@ import pino from "pino";
 import fs from "fs";
 import path from "path";
 
-// ==== KONFIGURASI ====
-const WARN_LIMIT = 1; // <--- SEKALI KIRIM LANGSUNG KICK
+const WARN_LIMIT = 1; 
 const AUTH_DIR = process.env.AUTH_DIR || "/data/auth_info";
 const WARN_FILE = path.join(path.dirname(AUTH_DIR), "warnings.json");
-
 const PHONE_NUMBER = "6283155656347"; 
 
-// ==== WARNING STORAGE ====
 let warnings = {};
 if (fs.existsSync(WARN_FILE)) {
-  try {
-    warnings = JSON.parse(fs.readFileSync(WARN_FILE, "utf-8"));
-  } catch {
-    warnings = {};
-  }
+  try { warnings = JSON.parse(fs.readFileSync(WARN_FILE, "utf-8")); } catch { warnings = {}; }
 }
 
-function saveWarnings() {
-  fs.writeFileSync(WARN_FILE, JSON.stringify(warnings, null, 2));
-}
-
+function saveWarnings() { fs.writeFileSync(WARN_FILE, JSON.stringify(warnings, null, 2)); }
 function addWarning(groupId, userId) {
   if (!warnings[groupId]) warnings[groupId] = {};
   if (!warnings[groupId][userId]) warnings[groupId][userId] = 0;
@@ -34,7 +24,6 @@ function addWarning(groupId, userId) {
   saveWarnings();
   return warnings[groupId][userId];
 }
-
 function resetWarning(groupId, userId) {
   if (warnings[groupId] && warnings[groupId][userId]) {
     delete warnings[groupId][userId];
@@ -42,15 +31,9 @@ function resetWarning(groupId, userId) {
   }
 }
 
-// ==== LINK DETECTOR ====
 const LINK_REGEX = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|bit\.ly|tinyurl\.com|cutt\.ly|s\.id|shorturl\.at|rb\.gy)/gi;
+function containsLink(text) { return LINK_REGEX.test(text || ""); }
 
-function containsLink(text) {
-  if (!text) return false;
-  return LINK_REGEX.test(text);
-}
-
-// ==== BOT START ====
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -91,7 +74,6 @@ async function startBot() {
     }
   });
 
-  // ==== MESSAGE HANDLER ====
   sock.ev.on("messages.upsert", async (m) => {
     const msg = m.messages[0];
     if (!msg.message || msg.key.fromMe) return;
@@ -100,12 +82,7 @@ async function startBot() {
     if (!groupId?.endsWith("@g.us")) return;
 
     const sender = msg.key.participant || msg.key.remoteJid;
-    const messageText =
-      msg.message.conversation ||
-      msg.message.extendedTextMessage?.text ||
-      msg.message.imageMessage?.caption ||
-      msg.message.videoMessage?.caption ||
-      "";
+    const messageText = msg.message.conversation || msg.message.extendedTextMessage?.text || msg.message.imageMessage?.caption || msg.message.videoMessage?.caption || "";
 
     if (!containsLink(messageText)) return;
 
@@ -129,12 +106,7 @@ async function startBot() {
       }
 
       await sock.sendMessage(groupId, {
-        delete: {
-          remoteJid: groupId,
-          fromMe: false,
-          id: msg.key.id,
-          participant: sender,
-        },
+        delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: sender },
       });
 
       const warnCount = addWarning(groupId, sender);
@@ -161,6 +133,12 @@ async function startBot() {
   return sock;
 }
 
+// Tambahan penangkap error biar ga langsung mati
+process.on("uncaughtException", (err) => console.log("Uncaught Exception:", err));
+process.on("unhandledRejection", (err) => console.log("Unhandled Rejection:", err));
+
 startBot().catch((err) => {
   console.error("Fatal error:", err);
+  // Beri jeda sebelum restart manual
+  setTimeout(startBot, 5000);
 });
