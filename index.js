@@ -66,12 +66,23 @@ async function start() {
 
     const sender = m.key.participant
     const meta = await sock.groupMetadata(groupId)
-    const admins = meta.participants.filter((p) => p.admin).map((p) => p.id)
-    const botId = sock.user.id.split(':')[0] + '@s.whatsapp.net'
+
+    // Cocokkan ID lewat nomor/LID supaya aman di grup format baru
+    const norm = (j = '') => j.split(':')[0].split('@')[0]
+    const admins = meta.participants.filter((p) => p.admin)
+    const isAdmin = (ids) =>
+      admins.some((p) => {
+        const adminIds = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm)
+        return ids.filter(Boolean).map(norm).some((x) => adminIds.includes(x))
+      })
+
+    const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
+    const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
+    console.log(`Link terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`)
 
     // Bot harus admin, dan admin lain dibebaskan
-    if (!admins.includes(botId)) return
-    if (admins.includes(sender)) return
+    if (!botIsAdmin) return
+    if (senderIsAdmin) return
 
     // Hapus pesan berisi link
     await sock.sendMessage(groupId, { delete: m.key })
