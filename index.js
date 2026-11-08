@@ -1,18 +1,17 @@
-import pkg from "@whiskeysockets/baileys";
-const makeWASocket = pkg.default;
-const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = pkg;
-
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+} from "@whiskeysockets/baileys";
 import pino from "pino";
 import fs from "fs";
 import path from "path";
 
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
-// Path volume di Railway (sesuai yang disuruh AI)
 const AUTH_DIR = process.env.AUTH_DIR || "/data/auth_info";
 const WARN_FILE = path.join(path.dirname(AUTH_DIR), "warnings.json");
 
-// MASUKIN NOMOR LU
 const PHONE_NUMBER = "18723532445"; 
 
 // ==== WARNING STORAGE ====
@@ -116,7 +115,6 @@ async function startBot() {
     try {
       const groupMetadata = await sock.groupMetadata(groupId);
       
-      // CARA PALING AMPUH NGE-CEK ADMIN (Tanpa ribet ID/LID)
       const botNumber = sock.user.id.split(":")[0];
       const isBotAdmin = groupMetadata.participants.some(p => 
         p.id.includes(botNumber) && (p.admin === "admin" || p.admin === "superadmin")
@@ -127,7 +125,6 @@ async function startBot() {
         return; 
       }
 
-      // Hapus Pesan
       await sock.sendMessage(groupId, {
         delete: {
           remoteJid: groupId,
