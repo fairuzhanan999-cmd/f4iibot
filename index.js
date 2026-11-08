@@ -1,14 +1,11 @@
-import * as baileys from "@whiskeysockets/baileys";
+import baileys from "@whiskeysockets/baileys";
 import pino from "pino";
 import fs from "fs";
 import path from "path";
 
-// ==== FIX IMPORT UNTUK ESM v6.6.0 ====
-// Ambil makeWASocket dari default atau dari object langsung
-const makeWASocket = baileys.default || baileys.makeWASocket;
-const useMultiFileAuthState = baileys.useMultiFileAuthState;
-const DisconnectReason = baileys.DisconnectReason;
-const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
+// ==== AMBIL FUNGSI DARI DEFAULT OBJECT ====
+const makeWASocket = baileys.default;
+const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
 
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
