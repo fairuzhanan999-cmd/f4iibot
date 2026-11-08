@@ -110,7 +110,7 @@ async function startBot() {
       ...(version ? { version } : {}),
       logger,
       printQRInTerminal: false,
-      browser: Browsers.ubuntu('Chrome'), // wajib browser valid agar pairing code diterima
+      browser: ['Ubuntu', 'Chrome', '20.0.04'], // wajib browser valid agar pairing code diterima
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
