@@ -4,12 +4,13 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
-import qrcode from "qrcode-terminal";
 import fs from "fs";
 
-// ==== CONFIG ====
-const WARN_LIMIT = 3; // max warning sebelum kick
+// ==== KONFIGURASI ====
+const WARN_LIMIT = 3; 
 const WARN_FILE = "./warnings.json";
+// MASUKIN NOMOR WA LU DI SINI (pake format 62, tanpa + atau spasi)
+const PHONE_NUMBER = "18723532445"; // <--- GANTI INI BOS!
 
 // ==== WARNING STORAGE ====
 let warnings = {};
@@ -41,7 +42,6 @@ function resetWarning(groupId, userId) {
 }
 
 // ==== LINK DETECTOR ====
-// Deteksi link biasa, WhatsApp invite, dan shortener umum
 const LINK_REGEX = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|bit\.ly|tinyurl\.com|cutt\.ly|s\.id|shorturl\.at|rb\.gy)/gi;
 
 function containsLink(text) {
@@ -58,17 +58,26 @@ async function startBot() {
     version,
     auth: state,
     logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
+    printQRInTerminal: false, // Matiin QR
   });
 
-  // ==== QR CODE ====
-  sock.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect, qr } = update;
+  // ==== PAIRING CODE LOGIC ====
+  if (!sock.authState.creds.registered) {
+    setTimeout(async () => {
+      try {
+        // Minta kode pairing 8 digit
+        let code = await sock.requestPairingCode(PHONE_NUMBER);
+        code = code?.match(/.{1,4}/g)?.join("-") || code;
+        console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
+      } catch (err) {
+        console.log("Gagal minta pairing code:", err.message);
+      }
+    }, 3000); // Tunggu 3 detik biar koneksi siap
+  }
 
-    if (qr) {
-      console.log("\n📱 Scan QR ini pake WhatsApp lu:\n");
-      qrcode.generate(qr, { small: true });
-    }
+  // ==== CONNECTION UPDATE ====
+  sock.ev.on("connection.update", (update) => {
+    const { connection, lastDisconnect } = update;
 
     if (connection === "close") {
       const shouldReconnect =
@@ -89,11 +98,9 @@ async function startBot() {
     if (msg.key.fromMe) return;
 
     const groupId = msg.key.remoteJid;
-    if (!groupId?.endsWith("@g.us")) return; // cuma handle grup
+    if (!groupId?.endsWith("@g.us")) return;
 
     const sender = msg.key.participant || msg.key.remoteJid;
-
-    // Ambil teks dari berbagai tipe pesan
     const messageText =
       msg.message.conversation ||
       msg.message.extendedTextMessage?.text ||
@@ -103,11 +110,9 @@ async function startBot() {
 
     if (!containsLink(messageText)) return;
 
-    // ==== ANTI-LINK TRIGGERED ====
     console.log(`🔗 Link detected from ${sender} in ${groupId}`);
 
     try {
-      // Hapus pesan
       await sock.sendMessage(groupId, {
         delete: {
           remoteJid: groupId,
@@ -117,12 +122,10 @@ async function startBot() {
         },
       });
 
-      // Kasih warning
       const warnCount = addWarning(groupId, sender);
       const mention = `@${sender.split("@")[0]}`;
 
       if (warnCount >= WARN_LIMIT) {
-        // Kick member
         await sock.groupParticipantsUpdate(groupId, [sender], "remove");
         await sock.sendMessage(groupId, {
           text: `🚫 ${mention} telah dikeluarkan karena mengirim link ${WARN_LIMIT}x.\n\n_Anti-Link Bot_`,
@@ -130,7 +133,6 @@ async function startBot() {
         });
         resetWarning(groupId, sender);
       } else {
-        // Warning
         await sock.sendMessage(groupId, {
           text: `⚠️ ${mention} jangan kirim link di grup ini!\nWarning: ${warnCount}/${WARN_LIMIT}\n\n_Anti-Link Bot_`,
           mentions: [sender],
@@ -144,7 +146,6 @@ async function startBot() {
   return sock;
 }
 
-// ==== RUN ====
 startBot().catch((err) => {
   console.error("Fatal error:", err);
   process.exit(1);
