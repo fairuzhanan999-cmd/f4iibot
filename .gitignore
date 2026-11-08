@@ -1,3 +1,4 @@
-node_modules
-auth_info
-.agent-sessions
+node_modules/
+session/
+warns.json
+.env
