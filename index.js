@@ -1,6 +1,6 @@
-import pkg from "@whiskeysockets/baileys";
-const makeWASocket = pkg.default;
-const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = pkg;
+import baileys from "@whiskeysockets/baileys";
+const makeWASocket = baileys.default;
+const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
 
 import pino from "pino";
 import fs from "fs";
@@ -60,7 +60,7 @@ async function startBot() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: ["Android", "Chrome", "114.0.0.0"], // Spoof jadi Android biar aman
+    browser: ["Android", "Chrome", "114.0.0.0"], 
     keepAliveIntervalMs: 30000,
   });
 
@@ -114,14 +114,11 @@ async function startBot() {
     try {
       const groupMetadata = await sock.groupMetadata(groupId);
       
-      // ==== FIX DETEKSI ADMIN (CEK LID & NOMOR HP) ====
       const botJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
       const botLid = sock.user.lid ? sock.user.lid.split(":")[0] + "@lid" : null;
       
       const isBotAdmin = groupMetadata.participants.some(p => {
-        // Cek apakah ini bot kita
         const isBot = p.id === botJid || p.id === botLid || p.jid === botJid || p.jid === botLid;
-        // Cek apakah dia admin
         const isAdmin = p.admin === "admin" || p.admin === "superadmin";
         return isBot && isAdmin;
       });
@@ -131,7 +128,6 @@ async function startBot() {
         return; 
       }
 
-      // Hapus Pesan
       await sock.sendMessage(groupId, {
         delete: {
           remoteJid: groupId,
