@@ -1,8 +1,7 @@
-import makeWASocket, {
-  useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-} from "@whiskeysockets/baileys";
+import pkg from "@whiskeysockets/baileys";
+const makeWASocket = pkg.default;
+const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = pkg;
+
 import pino from "pino";
 import fs from "fs";
 
@@ -72,7 +71,6 @@ async function startBot() {
     if (connection === "connecting" && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
-          // Pake nomor dari config
           let code = await sock.requestPairingCode(PHONE_NUMBER);
           code = code?.match(/.{1,4}/g)?.join("-") || code;
           console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
