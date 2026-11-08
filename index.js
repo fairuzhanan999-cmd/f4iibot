@@ -11,7 +11,8 @@ const WARN_LIMIT = 3;
 const AUTH_DIR = process.env.AUTH_DIR || "/data/auth_info";
 const WARN_FILE = path.join(path.dirname(AUTH_DIR), "warnings.json");
 
-const PHONE_NUMBER = "18723532445"; 
+// NOMOR BARU LU (tanpa + dan tanpa strip)
+const PHONE_NUMBER = "6283155656347"; 
 
 // ==== WARNING STORAGE ====
 let warnings = {};
@@ -60,7 +61,7 @@ async function startBot() {
     auth: state,
     logger: pino({ level: "silent" }),
     printQRInTerminal: false,
-    browser: ["Ubuntu", "Chrome", "20.0.04"], // Sama kayak script lama lu
+    browser: ["Ubuntu", "Chrome", "20.0.04"],
     keepAliveIntervalMs: 30000,
   });
 
@@ -69,7 +70,6 @@ async function startBot() {
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
 
-    // Logic pairing code yang persis kayak script lama lu
     if (connection === "connecting" && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
