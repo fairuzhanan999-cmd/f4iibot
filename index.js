@@ -1,11 +1,14 @@
-import makeWASocket, {
-  useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-} from "@whiskeysockets/baileys";
+import * as baileys from "@whiskeysockets/baileys";
 import pino from "pino";
 import fs from "fs";
 import path from "path";
+
+// ==== FIX IMPORT UNTUK ESM v6.6.0 ====
+// Ambil makeWASocket dari default atau dari object langsung
+const makeWASocket = baileys.default || baileys.makeWASocket;
+const useMultiFileAuthState = baileys.useMultiFileAuthState;
+const DisconnectReason = baileys.DisconnectReason;
+const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
 
 // ==== KONFIGURASI ====
 const WARN_LIMIT = 3; 
@@ -56,6 +59,7 @@ async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
+  // Panggil makeWASocket
   const sock = makeWASocket({
     version,
     auth: state,
@@ -125,6 +129,7 @@ async function startBot() {
         return; 
       }
 
+      // Hapus Pesan
       await sock.sendMessage(groupId, {
         delete: {
           remoteJid: groupId,
