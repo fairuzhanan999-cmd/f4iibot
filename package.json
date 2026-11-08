@@ -1,14 +1,12 @@
 {
   "name": "wa-antilink-bot",
   "version": "1.0.0",
-  "description": "WhatsApp Anti-Link Bot",
-  "main": "index.js",
   "type": "module",
-  "scripts": {
-    "start": "node index.js"
-  },
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=20" },
   "dependencies": {
     "@whiskeysockets/baileys": "6.6.0",
-    "pino": "^9.0.0"
+    "pino": "^9.5.0"
   }
 }
