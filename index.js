@@ -1,169 +1,253 @@
-import baileys from "@whiskeysockets/baileys";
+import baileys from '@whiskeysockets/baileys';
+import pino from 'pino';
+import fs from 'node:fs';
+
+// Baileys 6.6.0 adalah CJS: di ESM semua export ada di objek default
 const makeWASocket = baileys.default;
-const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
+const {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
+  Browsers,
+} = baileys;
 
-import pino from "pino";
-import fs from "fs";
-import path from "path";
+// ================= CONFIG =================
+const PHONE_NUMBER = '6289523032719';
+const AUTH_DIR = process.env.AUTH_DIR || 'auth_info'; // di Railway: mount volume lalu set AUTH_DIR=/data/auth_info
+const WARN_LIMIT = 1;
+const LINK_REGEX = /(https?:\/\/|www\.)[^\s]+|\b[a-z0-9-]+\.(com|net|org|id|io|me|xyz|info|co|link|site|online|top|club|ly|gg)\b(\/[^\s]*)?|chat\.whatsapp\.com\/[A-Za-z0-9]+/i;
+// Status code yang berarti sesi rusak / tidak valid -> hapus auth_info
+const CLEAR_AUTH_CODES = new Set([
+  DisconnectReason.loggedOut,        // 401
+  DisconnectReason.badSession,       // 500
+  DisconnectReason.forbidden,        // 403
+  DisconnectReason.multideviceMismatch, // 411
+]);
 
-// ==== KONFIGURASI ====
-const WARN_LIMIT = 1; // <--- SEKALI KIRIM LANGSUNG KICK
-// Pake folder default aja, jangan pake /data biar ga ribet
-const AUTH_DIR = "./auth_info"; 
-const WARN_FILE = "./warnings.json";
+const logger = pino({ level: 'silent' });
+const log = (step, msg) => console.log(`[${new Date().toISOString()}] [${step}] ${msg}`);
 
-// GANTI NOMOR BARU LU DI SINI BOS!
-const PHONE_NUMBER = "6289523032719"; 
+const warnings = new Map(); // `${group}:${user}` -> count
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let starting = false;
+let wipeOnNextStart = false; // penghapusan auth hanya dilakukan di awal startBot()
 
-// ==== WARNING STORAGE ====
-let warnings = {};
-if (fs.existsSync(WARN_FILE)) {
-  try { warnings = JSON.parse(fs.readFileSync(WARN_FILE, "utf-8")); } catch { warnings = {}; }
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function saveWarnings() { fs.writeFileSync(WARN_FILE, JSON.stringify(warnings, null, 2)); }
-function addWarning(groupId, userId) {
-  if (!warnings[groupId]) warnings[groupId] = {};
-  if (!warnings[groupId][userId]) warnings[groupId][userId] = 0;
-  warnings[groupId][userId]++;
-  saveWarnings();
-  return warnings[groupId][userId];
-}
-function resetWarning(groupId, userId) {
-  if (warnings[groupId] && warnings[groupId][userId]) {
-    delete warnings[groupId][userId];
-    saveWarnings();
-  }
-}
-
-// ==== LINK DETECTOR ====
-const LINK_REGEX = /(https?:\/\/|www\.|chat\.whatsapp\.com\/|bit\.ly|tinyurl\.com|cutt\.ly|s\.id|shorturl\.at|rb\.gy)/gi;
-function containsLink(text) { return LINK_REGEX.test(text || ""); }
-
-// ==== BOT START ====
-async function startBot() {
-  // Hapus folder auth_info kalo belom terdaftar
-  if (!fs.existsSync(AUTH_DIR)) {
+function clearAuth() {
+  try {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
     fs.mkdirSync(AUTH_DIR, { recursive: true });
+    log('AUTH', `Folder ${AUTH_DIR} dihapus, isi sekarang: ${fs.readdirSync(AUTH_DIR).length} file`);
+  } catch (e) {
+    log('AUTH', `Gagal hapus ${AUTH_DIR}: ${e.message}`);
   }
-
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
-
-  const sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-    browser: ["Android", "Chrome", "114.0.0.0"], 
-    keepAliveIntervalMs: 30000,
-    // Setting biar ga cepet putus pas pairing
-    connectTimeoutMs: 60000,
-    defaultQueryTimeoutMs: 60000,
-  });
-
-  sock.ev.on("creds.update", saveCreds);
-
-  // ==== PAIRING LOGIC (ANTI CRASH) ====
-  let isPairingRequested = false;
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
-
-    // Pas status 'connecting', tunggu sebentar baru minta kode
-    if (connection === "connecting" && !sock.authState.creds.registered && !isPairingRequested) {
-      isPairingRequested = true;
-      setTimeout(async () => {
-        try {
-          let code = await sock.requestPairingCode(PHONE_NUMBER);
-          code = code?.match(/.{1,4}/g)?.join("-") || code;
-          console.log(`\n⚠️ PAIRING CODE WA LU: ${code}\n`);
-        } catch (err) {
-          console.log("Gagal minta pairing code:", err.message);
-          isPairingRequested = false; // Bolehin coba lagi
-        }
-      }, 8000); // Nunggu 8 detik
-    }
-
-    if (connection === "close") {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`Koneksi putus (Status: ${statusCode}). Reconnect: ${shouldReconnect}`);
-      
-      if (shouldReconnect) {
-        // Jeda 5 detik sebelum restart biar ga spam
-        setTimeout(startBot, 5000);
-      }
-    } else if (connection === "open") {
-      console.log("✅ Bot connected!");
-      isPairingRequested = false;
-    }
-  });
-
-  // ==== MESSAGE HANDLER ====
-  sock.ev.on("messages.upsert", async (m) => {
-    const msg = m.messages[0];
-    if (!msg.message || msg.key.fromMe) return;
-
-    const groupId = msg.key.remoteJid;
-    if (!groupId?.endsWith("@g.us")) return;
-
-    const sender = msg.key.participant || msg.key.remoteJid;
-    const messageText = msg.message.conversation || msg.message.extendedTextMessage?.text || msg.message.imageMessage?.caption || msg.message.videoMessage?.caption || "";
-
-    if (!containsLink(messageText)) return;
-
-    console.log(`🔗 Link detected from ${sender} in ${groupId}`);
-
-    try {
-      const groupMetadata = await sock.groupMetadata(groupId);
-      
-      const botJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-      const botLid = sock.user.lid ? sock.user.lid.split(":")[0] + "@lid" : null;
-      
-      const isBotAdmin = groupMetadata.participants.some(p => {
-        const isBot = p.id === botJid || p.id === botLid || p.jid === botJid || p.jid === botLid;
-        const isAdmin = p.admin === "admin" || p.admin === "superadmin";
-        return isBot && isAdmin;
-      });
-
-      if (!isBotAdmin) {
-        console.log(`[ANTI-LINK] Bot bukan admin di grup ini.`);
-        return; 
-      }
-
-      await sock.sendMessage(groupId, {
-        delete: { remoteJid: groupId, fromMe: false, id: msg.key.id, participant: sender },
-      });
-
-      const warnCount = addWarning(groupId, sender);
-      const mention = `@${sender.split("@")[0]}`;
-
-      if (warnCount >= WARN_LIMIT) {
-        await sock.groupParticipantsUpdate(groupId, [sender], "remove");
-        await sock.sendMessage(groupId, {
-          text: `🚫 ${mention} telah dikeluarkan karena mengirim link.\n\n_Anti-Link Bot_`,
-          mentions: [sender],
-        });
-        resetWarning(groupId, sender);
-      } else {
-        await sock.sendMessage(groupId, {
-          text: `⚠️ ${mention} jangan kirim link di grup ini!\nWarning: ${warnCount}/${WARN_LIMIT}\n\n_Anti-Link Bot_`,
-          mentions: [sender],
-        });
-      }
-    } catch (err) {
-      console.error("Gagal proses anti-link:", err.message);
-    }
-  });
-
-  return sock;
 }
 
-// Error handling global biar ga mati total
-process.on("uncaughtException", (err) => console.log("Uncaught Exception:", err));
-process.on("unhandledRejection", (err) => console.log("Unhandled Rejection:", err));
+// Hapus sesi lama sebelum pairing: belum terdaftar, atau terdaftar untuk nomor lain.
+function resetStaleAuth() {
+  if (wipeOnNextStart) {
+    wipeOnNextStart = false;
+    log('AUTH', 'Reset diminta setelah koneksi gagal, auth dihapus');
+    clearAuth();
+    return;
+  }
+  if (!fs.existsSync(AUTH_DIR) || fs.readdirSync(AUTH_DIR).length === 0) {
+    log('AUTH', `${AUTH_DIR} kosong, mulai bersih`);
+    return;
+  }
+  let creds = null;
+  try { creds = JSON.parse(fs.readFileSync(`${AUTH_DIR}/creds.json`, 'utf8')); } catch {}
+  const meNumber = creds?.me?.id?.split(':')[0]?.split('@')[0];
+  if (!creds || !creds.me) {
+    log('AUTH', 'Sesi lama belum selesai ditautkan (tanpa data akun), dihapus sebelum pairing baru');
+    clearAuth();
+  } else if (meNumber && meNumber !== PHONE_NUMBER) {
+    log('AUTH', `Sesi milik nomor lain (${meNumber}), dihapus`);
+    clearAuth();
+  } else {
+    log('AUTH', `Sesi valid untuk ${meNumber || PHONE_NUMBER}, dipakai ulang`);
+  }
+}
 
-startBot().catch((err) => {
-  console.error("Fatal error:", err);
-  setTimeout(startBot, 5000);
-});
+function scheduleReconnect(reason) {
+  if (reconnectTimer) return;
+  reconnectAttempts++;
+  const delay = Math.min(5000 * 2 ** Math.min(reconnectAttempts - 1, 5), 120000);
+  log('RECONNECT', `${reason}. Percobaan #${reconnectAttempts}, tunggu ${delay / 1000}s`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot().catch(onStartError);
+  }, delay);
+}
+
+function onStartError(e) {
+  log('ERROR', `startBot gagal: ${e?.stack || e}`);
+  scheduleReconnect('Error saat start');
+}
+
+async function startBot() {
+  if (starting) return;
+  starting = true;
+  try {
+    resetStaleAuth();
+    log('LOAD', `Memuat auth state dari ${AUTH_DIR}`);
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+    log('LOAD', 'Mengambil versi WhatsApp Web terbaru');
+    let version;
+    try {
+      ({ version } = await fetchLatestBaileysVersion());
+      log('LOAD', `Versi WA: ${version.join('.')}`);
+    } catch (e) {
+      log('LOAD', `Gagal fetch versi (${e.message}), pakai default Baileys`);
+    }
+
+    log('CONNECTING', 'Membuat socket...');
+    const sock = makeWASocket({
+      ...(version ? { version } : {}),
+      logger,
+      printQRInTerminal: false,
+      browser: Browsers.ubuntu('Chrome'), // wajib browser valid agar pairing code diterima
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, logger),
+      },
+      markOnlineOnConnect: false,
+      keepAliveIntervalMs: 30000,
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      syncFullHistory: false,
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    let pairingRequested = false;
+    let connectingDelay = null; // jeda 5 detik sejak status 'connecting'
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (connection) log('CONNECTION', `status: ${connection}`);
+      if (connection === 'connecting' && !connectingDelay) {
+        connectingDelay = sleep(5000);
+      }
+
+      // 'qr' dikirim server ketika handshake siap & belum terdaftar => saat yang tepat minta pairing code
+      if (qr && !sock.authState.creds.registered && !pairingRequested) {
+        pairingRequested = true;
+        try {
+          await connectingDelay; // tunggu 5 detik sejak 'connecting' (handshake sudah siap lewat event qr)
+          log('PAIRING', `Meminta pairing code untuk ${PHONE_NUMBER}...`);
+          const code = await sock.requestPairingCode(PHONE_NUMBER); // 6.6.0: kode acak dari WhatsApp
+          const pretty = code?.match(/.{1,4}/g)?.join('-') || code;
+          log('PAIRING', `KODE PAIRING: ${pretty}`);
+          log('PAIRING', 'WhatsApp > Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon. Masukkan kode dalam ~60 detik.');
+        } catch (e) {
+          pairingRequested = false;
+          log('PAIRING', `Gagal minta kode: ${e.message}`);
+          try { sock.end(e); } catch {}
+        }
+      }
+
+      if (connection === 'open') {
+        reconnectAttempts = 0;
+        log('SUCCESS', `Terhubung sebagai ${sock.user?.id}`);
+      }
+
+      if (connection === 'close') {
+        const code = lastDisconnect?.error?.output?.statusCode;
+        const msg = lastDisconnect?.error?.message;
+        log('CLOSE', `code=${code} msg=${msg}`);
+        try { sock.ev.removeAllListeners(); } catch {}
+        starting = false;
+
+        if (CLEAR_AUTH_CODES.has(code)) {
+          wipeOnNextStart = true;
+          reconnectAttempts = 0;
+          return scheduleReconnect(`Sesi tidak valid (code ${code}), auth dibersihkan`);
+        }
+        if (!sock.authState.creds.registered && !sock.authState.creds.me && pairingRequested) {
+          // pairing gagal / kedaluwarsa: bersihkan state setengah jadi di start berikutnya
+          wipeOnNextStart = true;
+        }
+        scheduleReconnect(`Koneksi tertutup (code ${code})`);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+      for (const m of messages) {
+        try { await handleAntiLink(sock, m); } catch (e) { log('ANTILINK', `Error: ${e.message}`); }
+      }
+    });
+  } finally {
+    starting = false;
+  }
+}
+
+function getText(m) {
+  const c = m.message;
+  if (!c) return '';
+  return (
+    c.conversation ||
+    c.extendedTextMessage?.text ||
+    c.imageMessage?.caption ||
+    c.videoMessage?.caption ||
+    c.documentMessage?.caption ||
+    ''
+  );
+}
+
+async function handleAntiLink(sock, m) {
+  const jid = m.key.remoteJid;
+  if (!jid?.endsWith('@g.us') || m.key.fromMe) return;
+  const text = getText(m);
+  if (!text || !LINK_REGEX.test(text)) return;
+
+  const sender = m.key.participant || m.participant;
+  if (!sender) return;
+
+  const meta = await sock.groupMetadata(jid);
+  const isAdmin = (id) => meta.participants.some((p) => p.id === id && p.admin);
+  if (isAdmin(sender)) return; // admin boleh kirim link
+
+  const botId = sock.user.id.replace(/:\d+@/, '@');
+  const botIsAdmin = meta.participants.some((p) => p.id.replace(/:\d+@/, '@') === botId && p.admin);
+  if (!botIsAdmin) {
+    log('ANTILINK', `Link terdeteksi di ${meta.subject} tapi bot bukan admin`);
+    return;
+  }
+
+  await sock.sendMessage(jid, { delete: m.key });
+  const key = `${jid}:${sender}`;
+  const count = (warnings.get(key) || 0) + 1;
+  warnings.set(key, count);
+  log('ANTILINK', `Link dihapus dari ${sender} (${count}/${WARN_LIMIT})`);
+
+  if (count >= WARN_LIMIT) {
+    await sock.sendMessage(jid, {
+      text: `@${sender.split('@')[0]} dikeluarkan karena mengirim link.`,
+      mentions: [sender],
+    });
+    await sock.groupParticipantsUpdate(jid, [sender], 'remove');
+    warnings.delete(key);
+    log('ANTILINK', `${sender} di-kick`);
+  } else {
+    await sock.sendMessage(jid, {
+      text: `@${sender.split('@')[0]} dilarang kirim link! Peringatan ${count}/${WARN_LIMIT}.`,
+      mentions: [sender],
+    });
+  }
+}
+
+// Jangan crash karena error tak tertangani
+process.on('unhandledRejection', (e) => log('UNHANDLED', `rejection: ${e?.stack || e}`));
+process.on('uncaughtException', (e) => log('UNCAUGHT', `exception: ${e?.stack || e}`));
+for (const s of ['SIGTERM', 'SIGINT']) {
+  process.on(s, () => { log('SHUTDOWN', `${s} diterima, keluar`); process.exit(0); });
+}
+
+log('LOAD', 'Bot start');
+startBot().catch(onStartError);
