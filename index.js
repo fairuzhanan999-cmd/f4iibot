@@ -7,6 +7,8 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  Browsers,
+  fetchLatestBaileysVersion,
 } = require('@whiskeysockets/baileys')
 const pino = require('pino')
 const fs = require('fs')
@@ -46,7 +48,13 @@ function isGroupStatus(message) {
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(`${DATA_DIR}/session`)
-  const sock = makeWASocket({ auth: state, logger: pino({ level: 'silent' }) })
+  const { version } = await fetchLatestBaileysVersion()
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    browser: Browsers.ubuntu('Chrome'),
+    logger: pino({ level: 'silent' }),
+  })
 
   sock.ev.on('creds.update', saveCreds)
 
@@ -60,7 +68,8 @@ async function start() {
     if (connection === 'open') console.log('Bot anti status grup aktif ✅')
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
-      if (code !== DisconnectReason.loggedOut) start()
+      console.log('Koneksi ditutup | status:', code, '|', lastDisconnect?.error?.message)
+      if (code !== DisconnectReason.loggedOut) setTimeout(start, 3000)
       else console.log('Logout. Hapus folder session lalu pairing ulang.')
     }
   })
