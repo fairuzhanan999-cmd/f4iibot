@@ -1,7 +1,7 @@
 // Anti Status Grup WhatsApp Bot (Baileys)
 // Member non-admin posting "status grup" -> dihapus + warn, pelanggaran lanjut = kick
-// Jalankan: PHONE_NUMBER=18723532445 node index.js  (login pairing code)
-// Debug tipe pesan: DEBUG=1 node index.js
+// Jalankan: node index.js  (login pairing code ke nomor bot)
+// Debug tipe pesan: ubah DEBUG jadi true
 
 const {
   default: makeWASocket,
@@ -11,10 +11,10 @@ const {
 const pino = require('pino')
 const fs = require('fs')
 
-const MAX_WARN = Number(process.env.MAX_WARN ?? 1) // 0 = langsung kick
-const DATA_DIR = process.env.DATA_DIR || '.'
-const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '')
-const DEBUG = !!process.env.DEBUG
+const MAX_WARN = 1 // 0 = langsung kick
+const DATA_DIR = '.'
+const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
+const DEBUG = false
 fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
@@ -51,10 +51,6 @@ async function start() {
   sock.ev.on('creds.update', saveCreds)
 
   if (!sock.authState.creds.registered) {
-    if (!PHONE_NUMBER) {
-      console.error('Set env PHONE_NUMBER dulu (contoh 18723532445)')
-      process.exit(1)
-    }
     await new Promise((r) => setTimeout(r, 3000))
     const code = await sock.requestPairingCode(PHONE_NUMBER)
     console.log('PAIRING CODE:', code.match(/.{1,4}/g).join('-'))
