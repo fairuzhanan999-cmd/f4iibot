@@ -1,7 +1,8 @@
-// WhatsApp Bot (Baileys) — 3 fitur:
+// WhatsApp Bot (Baileys) — 4 fitur:
 // 1) Anti-Link        : pesan berisi link dihapus
 // 2) Anti Status Grup : status grup dari non-admin -> langsung kick
 // 3) Anti Saluran     : pesan teruskan dari saluran (channel) dihapus
+// 4) Anti Kudeta      : admin dadakan diturunkan, admin yang diturunkan paksa dinaikin lagi
 // Anti-Link & Anti Saluran: pelanggaran 1 = peringatan, berikutnya = kick
 // Admin kebal
 // Jalankan: node index.js (login pairing code ke nomor bot)
@@ -26,6 +27,11 @@ fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
 const save = () => fs.writeFileSync(DB, JSON.stringify(warns, null, 2))
+
+// daftar admin yang dijaga per grup (anti kudeta)
+const ADM_DB = `${DATA_DIR}/admins.json`
+const guarded = fs.existsSync(ADM_DB) ? JSON.parse(fs.readFileSync(ADM_DB)) : {}
+const saveGuarded = () => fs.writeFileSync(ADM_DB, JSON.stringify(guarded, null, 2))
 
 const LINK_REGEX =
   /(https?:\/\/|www\.)\S+|chat\.whatsapp\.com\/\S+|wa\.me\/\S+|\b[a-z0-9-]+\.(com|net|org|id|io|xyz|me|link|gg|co|site|online)\b/i
@@ -126,7 +132,10 @@ async function start() {
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-    if (connection === 'open') console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran)')
+    if (connection === 'open') {
+      console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran + anti kudeta)')
+      initGuarded()
+    }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
       console.log('Koneksi ditutup | status:', code, '|', lastDisconnect?.error?.message)
@@ -264,6 +273,138 @@ async function start() {
       } catch (e) {
         console.error('Error handler:', e?.message || e)
       }
+    }
+  })
+  // ================= ANTI KUDETA =================
+  const norm = (j = '') => String(j).split(':')[0].split('@')[0]
+  const jidOf = (p) => (typeof p === 'string' ? p : p?.id)
+  const canon = (p) => norm(p.phoneNumber || p.id)
+
+  // semua identitas (nomor/LID) milik sebuah jid, dicocokkan lewat daftar peserta grup
+  function idsOf(jids, meta) {
+    const out = new Set(jids.filter(Boolean).map(norm))
+    for (const p of meta.participants) {
+      const pid = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm)
+      if (pid.some((x) => out.has(x))) pid.forEach((x) => out.add(x))
+    }
+    return out
+  }
+  const keyOf = (jid, meta) => {
+    const ids = idsOf([jid], meta)
+    const p = meta.participants.find((q) =>
+      [q.id, q.phoneNumber, q.lid].filter(Boolean).map(norm).some((x) => ids.has(x))
+    )
+    return p ? canon(p) : norm(jid)
+  }
+  const anyIn = (ids, set) => [...ids].some((x) => set.has(x))
+
+  async function initGuarded() {
+    try {
+      const all = await sock.groupFetchAllParticipating()
+      for (const meta of Object.values(all)) {
+        if (!guarded[meta.id]) {
+          guarded[meta.id] = meta.participants.filter((p) => p.admin).map(canon)
+        }
+      }
+      saveGuarded()
+      console.log('Admin dijaga untuk', Object.keys(guarded).length, 'grup')
+    } catch (e) {
+      console.error('initGuarded gagal |', e?.message || e)
+    }
+  }
+
+  sock.ev.on('groups.upsert', async (groups) => {
+    for (const meta of groups) {
+      if (!guarded[meta.id]) {
+        guarded[meta.id] = meta.participants.filter((p) => p.admin).map(canon)
+        saveGuarded()
+      }
+    }
+  })
+
+  sock.ev.on('group-participants.update', async (ev) => {
+    const { id: groupId, author, action } = ev
+    if (action !== 'promote' && action !== 'demote') return
+    try {
+      const meta = await sock.groupMetadata(groupId)
+      const botIds = idsOf([sock.user?.id, sock.user?.lid], meta)
+      const botIsAdmin = meta.participants.some(
+        (p) => p.admin && [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm).some((x) => botIds.has(x))
+      )
+
+      const targets = (ev.participants || []).map(jidOf).filter(Boolean)
+      const authorIds = idsOf([author, ev.authorPn], meta)
+      const authorIsBot = anyIn(authorIds, botIds)
+
+      // inisialisasi lazy: rekonstruksi daftar admin sebelum event ini
+      if (!guarded[groupId]) {
+        const set = new Set(meta.participants.filter((p) => p.admin).map(canon))
+        for (const t of targets) {
+          if (action === 'promote') set.delete(keyOf(t, meta))
+          else set.add(keyOf(t, meta))
+        }
+        guarded[groupId] = [...set]
+      }
+      const guard = new Set(guarded[groupId])
+      const commit = () => { guarded[groupId] = [...guard]; saveGuarded() }
+
+      // pengangkat sah = bot sendiri atau admin grup yang sudah admin sebelumnya
+      const authorIsAdmin = !!author && guard.has(keyOf(author, meta))
+
+      let violation = false
+      for (const t of targets) {
+        const tKey = keyOf(t, meta)
+        const tIsBot = anyIn(idsOf([t], meta), botIds)
+
+        if (action === 'promote') {
+          if (authorIsBot || authorIsAdmin || tIsBot || guard.has(tKey)) { guard.add(tKey); continue }
+          // admin dadakan (pengangkatnya bukan admin/bot) -> turunin
+          if (!botIsAdmin) continue
+          console.log('KUDETA: admin dadakan', t, 'diangkat oleh', author)
+          await sock.groupParticipantsUpdate(groupId, [t], 'demote').catch((e) =>
+            console.error('demote gagal |', e?.message || e)
+          )
+          violation = true
+        } else {
+          // demote oleh bot / admin grup = sah, daftar jaga ikut diupdate
+          if (authorIsBot || authorIsAdmin) { guard.delete(tKey); continue }
+          if (!guard.has(tKey)) continue
+          // diturunin oleh yang bukan admin tercatat (admin dadakan) -> naikin lagi
+          if (!botIsAdmin) continue
+          console.log('KUDETA: admin', t, 'diturunin oleh', author)
+          await sock.groupParticipantsUpdate(groupId, [t], 'promote').catch((e) =>
+            console.error('promote gagal |', e?.message || e)
+          )
+          violation = true
+        }
+      }
+      commit()
+
+      // warn pelaku (1x), pelanggaran berikutnya pelaku ikut diturunin
+      if (violation && author && botIsAdmin && !authorIsBot) {
+        const aKey = `kudeta:${groupId}:${keyOf(author, meta)}`
+        warns[aKey] = (warns[aKey] || 0) + 1
+        save()
+        const tag = '@' + norm(author)
+        if (warns[aKey] <= 1) {
+          await sock.sendMessage(groupId, {
+            text: `⚠️ ${tag}, dilarang ubah admin grup!\nAdmin dadakan diturunkan & admin yang diturunkan dikembalikan.\nPeringatan 1/1. Ulangi lagi = kamu ikut diturunkan.`,
+            mentions: [author],
+          })
+        } else {
+          await sock.sendMessage(groupId, {
+            text: `🚫 ${tag} diturunkan dari admin karena berulang kali ubah admin grup.`,
+            mentions: [author],
+          })
+          await sock.groupParticipantsUpdate(groupId, [author], 'demote').catch((e) =>
+            console.error('demote pelaku gagal |', e?.message || e)
+          )
+          delete warns[aKey]
+          save()
+        }
+      }
+    } catch (e) {
+      console.error('Error anti kudeta:', e?.message || e)
     }
   })
 }
