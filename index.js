@@ -3,7 +3,8 @@
 // 2) Anti Status Grup : status grup dari non-admin -> langsung kick
 // 3) Anti Saluran     : pesan teruskan dari saluran (channel) dihapus
 // 4) Anti Kudeta      : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
-// Anti-Link, Anti Saluran, Anti Kudeta: pelanggaran 1 = warn, berikutnya = kick / turun admin
+// Anti-Link & Anti Saluran: hapus pesan + warn (tanpa kick)
+// Anti Kudeta: warn 1x, berikutnya diturunin dari admin
 // Admin kebal (kecuali anti kudeta)
 // Jalankan: node index.js (login pairing code ke nomor bot)
 
@@ -47,11 +48,32 @@ function unwrap(msg) {
   return x
 }
 
-// deteksi pesan status grup (groupStatusMessage / groupStatusMessageV2)
+// deteksi pesan status grup:
+// 1) pembungkus groupStatusMessage / groupStatusMessageV2
+// 2) penanda di contextInfo (isGroupStatus / statusAttributions GROUP_STATUS), buat status foto/video
+//    (reply ke status diabaikan: yang punya stanzaId/quotedMessage tidak dihitung)
 function isGroupStatus(message) {
-  return [message, unwrap(message)]
-    .filter(Boolean)
-    .some((l) => Object.keys(l).some((k) => /^groupStatusMessage/i.test(k)))
+  const layers = [message, unwrap(message)].filter(Boolean)
+  if (layers.some((l) => Object.keys(l).some((k) => /^groupStatusMessage/i.test(k)))) return true
+
+  const walk = (o, d = 0) => {
+    if (!o || typeof o !== 'object' || d > 10) return false
+    const isReply = !!(o.stanzaId || o.quotedMessage)
+    if (!isReply) {
+      if (o.isGroupStatus === true) return true
+      if (
+        Array.isArray(o.statusAttributions) &&
+        o.statusAttributions.some((a) => a?.type === 'GROUP_STATUS' || a?.groupStatus)
+      )
+        return true
+    }
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'quotedMessage') continue
+      if (walk(v, d + 1)) return true
+    }
+    return false
+  }
+  return walk(message)
 }
 
 // deteksi pesan yang diteruskan dari saluran (channel/newsletter)
@@ -138,7 +160,7 @@ async function start() {
     }
   })
 
-  // hapus pesan; status grup = langsung kick, lainnya warn dulu baru kick
+  // hapus pesan; status grup = langsung kick, link/saluran = warn saja
   async function punish({ groupId, m, sender, type, warnText, kickText }) {
     if (type === 'status') {
       if (DEBUG) console.log('PESAN STATUS GRUP:', dump(m))
@@ -189,18 +211,8 @@ async function start() {
       return
     }
 
-    // link & saluran: warn dulu, lanjut = kick
-    const key = `${type}:${groupId}:${sender}`
-    warns[key] = (warns[key] || 0) + 1
-    save()
-    if (warns[key] <= MAX_WARN) {
-      await sock.sendMessage(groupId, { text: warnText(tag, warns[key]), mentions: [sender] })
-    } else {
-      await sock.sendMessage(groupId, { text: kickText(tag), mentions: [sender] })
-      await sock.groupParticipantsUpdate(groupId, [sender], 'remove')
-      delete warns[key]
-      save()
-    }
+    // link & saluran: hapus pesan + warn saja (tanpa kick)
+    await sock.sendMessage(groupId, { text: warnText(tag), mentions: [sender] })
   }
 
   sock.ev.on('messages.upsert', async ({ messages }) => {
@@ -255,16 +267,12 @@ async function start() {
         } else if (isChannel) {
           await punish({
             groupId, m, sender, type: 'saluran',
-            warnText: (tag, n) =>
-              `⚠️ ${tag}, dilarang teruskan pesan saluran ke grup ini!\nPeringatan ${n}/${MAX_WARN}. Pelanggaran berikutnya akan di-kick.`,
-            kickText: (tag) => `🚫 ${tag} dikeluarkan karena meneruskan pesan saluran berulang kali.`,
+            warnText: (tag) => `⚠️ ${tag}, dilarang teruskan pesan saluran ke grup ini!`,
           })
         } else {
           await punish({
             groupId, m, sender, type: 'link',
-            warnText: (tag, n) =>
-              `⚠️ ${tag}, dilarang kirim link di grup ini!\nPeringatan ${n}/${MAX_WARN}. Pelanggaran berikutnya akan di-kick.`,
-            kickText: (tag) => `🚫 ${tag} dikeluarkan karena mengirim link berulang kali.`,
+            warnText: (tag) => `⚠️ ${tag}, dilarang kirim link di grup ini!`,
           })
         }
       } catch (e) {
