@@ -1,7 +1,7 @@
-// Anti-Link WhatsApp Bot (Baileys)
-// Pelanggaran 1 = peringatan, pelanggaran 2 = kick
-// Install: npm i @whiskeysockets/baileys pino qrcode-terminal
-// Jalankan: node index.js (scan QR di terminal)
+// Anti Status Grup WhatsApp Bot (Baileys)
+// Member non-admin posting "status grup" -> dihapus + warn, pelanggaran lanjut = kick
+// Jalankan: PHONE_NUMBER=18723532445 node index.js  (login pairing code)
+// Debug tipe pesan: DEBUG=1 node index.js
 
 const {
   default: makeWASocket,
@@ -11,16 +11,38 @@ const {
 const pino = require('pino')
 const fs = require('fs')
 
-const MAX_WARN = 1 // jumlah peringatan sebelum kick
-const DATA_DIR = process.env.DATA_DIR || '.' // di Railway: /data (Volume)
+const MAX_WARN = Number(process.env.MAX_WARN ?? 1) // 0 = langsung kick
+const DATA_DIR = process.env.DATA_DIR || '.'
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '')
+const DEBUG = !!process.env.DEBUG
 fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
 const save = () => fs.writeFileSync(DB, JSON.stringify(warns, null, 2))
 
-const LINK_REGEX =
-  /(https?:\/\/|www\.)\S+|chat\.whatsapp\.com\/\S+|wa\.me\/\S+|\b[a-z0-9-]+\.(com|net|org|id|io|xyz|me|link|gg|co|site|online)\b/i
+// buka bungkus ephemeral / viewOnce / dll
+function unwrap(msg) {
+  let x = msg
+  for (let i = 0; i < 5 && x; i++) {
+    const inner =
+      x.ephemeralMessage?.message ||
+      x.viewOnceMessage?.message ||
+      x.viewOnceMessageV2?.message ||
+      x.documentWithCaptionMessage?.message ||
+      x.editedMessage?.message
+    if (!inner) break
+    x = inner
+  }
+  return x
+}
+
+// deteksi pesan status grup (groupStatusMessage / groupStatusMessageV2)
+function isGroupStatus(message) {
+  const layers = [message, unwrap(message)].filter(Boolean)
+  return layers.some((l) =>
+    Object.keys(l).some((k) => /^groupStatusMessage/i.test(k))
+  )
+}
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(`${DATA_DIR}/session`)
@@ -28,10 +50,9 @@ async function start() {
 
   sock.ev.on('creds.update', saveCreds)
 
-  // Login pakai pairing code (tanpa QR)
   if (!sock.authState.creds.registered) {
     if (!PHONE_NUMBER) {
-      console.error('Set env PHONE_NUMBER dulu (contoh 6281234567890)')
+      console.error('Set env PHONE_NUMBER dulu (contoh 18723532445)')
       process.exit(1)
     }
     await new Promise((r) => setTimeout(r, 3000))
@@ -40,72 +61,67 @@ async function start() {
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-    if (connection === 'open') console.log('Bot aktif ✅')
+    if (connection === 'open') console.log('Bot anti status grup aktif ✅')
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
       if (code !== DisconnectReason.loggedOut) start()
-      else console.log('Logout. Hapus folder session lalu scan ulang.')
+      else console.log('Logout. Hapus folder session lalu pairing ulang.')
     }
   })
 
   sock.ev.on('messages.upsert', async ({ messages }) => {
-    const m = messages[0]
-    if (!m?.message || m.key.fromMe) return
+    for (const m of messages) {
+      try {
+        if (!m?.message || m.key.fromMe) continue
 
-    const groupId = m.key.remoteJid
-    if (!groupId.endsWith('@g.us')) return
+        const groupId = m.key.remoteJid
+        if (!groupId?.endsWith('@g.us')) continue
 
-    const msg = m.message
-    const text =
-      msg.conversation ||
-      msg.extendedTextMessage?.text ||
-      msg.imageMessage?.caption ||
-      msg.videoMessage?.caption ||
-      ''
-    if (!LINK_REGEX.test(text)) return
+        if (DEBUG) console.log('keys:', Object.keys(m.message))
+        if (!isGroupStatus(m.message)) continue
 
-    const sender = m.key.participant
-    const meta = await sock.groupMetadata(groupId)
+        const sender = m.key.participant || m.participant
+        const meta = await sock.groupMetadata(groupId)
 
-    // Cocokkan ID lewat nomor/LID supaya aman di grup format baru
-    const norm = (j = '') => j.split(':')[0].split('@')[0]
-    const admins = meta.participants.filter((p) => p.admin)
-    const isAdmin = (ids) =>
-      admins.some((p) => {
-        const adminIds = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm)
-        return ids.filter(Boolean).map(norm).some((x) => adminIds.includes(x))
-      })
+        const norm = (j = '') => j.split(':')[0].split('@')[0]
+        const admins = meta.participants.filter((p) => p.admin)
+        const isAdmin = (ids) =>
+          admins.some((p) => {
+            const adminIds = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm)
+            return ids.filter(Boolean).map(norm).some((x) => adminIds.includes(x))
+          })
 
-    const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
-    const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
-    console.log(`Link terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`)
+        const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
+        const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
+        console.log(`Status grup terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`)
 
-    // Bot harus admin, dan admin lain dibebaskan
-    if (!botIsAdmin) return
-    if (senderIsAdmin) return
+        if (!botIsAdmin || senderIsAdmin) continue
 
-    // Hapus pesan berisi link
-    await sock.sendMessage(groupId, { delete: m.key })
+        // hapus status grup
+        await sock.sendMessage(groupId, { delete: m.key })
 
-    const key = `${groupId}:${sender}`
-    warns[key] = (warns[key] || 0) + 1
-    save()
+        const key = `${groupId}:${sender}`
+        warns[key] = (warns[key] || 0) + 1
+        save()
+        const tag = '@' + sender.split('@')[0]
 
-    const tag = '@' + sender.split('@')[0]
-
-    if (warns[key] <= MAX_WARN) {
-      await sock.sendMessage(groupId, {
-        text: `⚠️ ${tag}, dilarang kirim link di grup ini!\nPeringatan ${warns[key]}/${MAX_WARN}. Pelanggaran berikutnya akan di-kick.`,
-        mentions: [sender],
-      })
-    } else {
-      await sock.sendMessage(groupId, {
-        text: `🚫 ${tag} dikeluarkan karena mengirim link berulang kali.`,
-        mentions: [sender],
-      })
-      await sock.groupParticipantsUpdate(groupId, [sender], 'remove')
-      delete warns[key]
-      save()
+        if (warns[key] <= MAX_WARN) {
+          await sock.sendMessage(groupId, {
+            text: `⚠️ ${tag}, dilarang bikin status grup di sini!\nPeringatan ${warns[key]}/${MAX_WARN}. Ulangi lagi = kick.`,
+            mentions: [sender],
+          })
+        } else {
+          await sock.sendMessage(groupId, {
+            text: `🚫 ${tag} dikeluarkan karena spam status grup.`,
+            mentions: [sender],
+          })
+          await sock.groupParticipantsUpdate(groupId, [sender], 'remove')
+          delete warns[key]
+          save()
+        }
+      } catch (e) {
+        console.error('Error handler:', e?.message || e)
+      }
     }
   })
 }
