@@ -1,7 +1,9 @@
-// WhatsApp Bot (Baileys) — 2 fitur:
+// WhatsApp Bot (Baileys) — 3 fitur:
 // 1) Anti-Link        : pesan berisi link dihapus
-// 2) Anti Status Grup : status grup dari non-admin dihapus
-// Pelanggaran 1 = peringatan, pelanggaran berikutnya = kick (admin kebal)
+// 2) Anti Status Grup : status grup dari non-admin -> langsung kick
+// 3) Anti Saluran     : pesan teruskan dari saluran (channel) dihapus
+// Anti-Link & Anti Saluran: pelanggaran 1 = peringatan, berikutnya = kick
+// Admin kebal
 // Jalankan: node index.js (login pairing code ke nomor bot)
 
 const {
@@ -49,6 +51,21 @@ function isGroupStatus(message) {
   return [message, unwrap(message)]
     .filter(Boolean)
     .some((l) => Object.keys(l).some((k) => /^groupStatusMessage/i.test(k)))
+}
+
+// deteksi pesan yang diteruskan dari saluran (channel/newsletter)
+// (reply/quote diabaikan biar ga salah deteksi)
+function isFromChannel(message) {
+  const walk = (o, d = 0) => {
+    if (!o || typeof o !== 'object' || d > 10) return false
+    if (o.forwardedNewsletterMessageInfo) return true
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'quotedMessage') continue
+      if (walk(v, d + 1)) return true
+    }
+    return false
+  }
+  return walk(message)
 }
 
 // nama pembungkus status grup (groupStatusMessage / groupStatusMessageV2)
@@ -109,7 +126,7 @@ async function start() {
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
-    if (connection === 'open') console.log('Bot aktif ✅ (anti-link + anti status grup)')
+    if (connection === 'open') console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran)')
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
       console.log('Koneksi ditutup | status:', code, '|', lastDisconnect?.error?.message)
@@ -121,7 +138,7 @@ async function start() {
   // hapus pesan + warn/kick (dipakai kedua fitur)
   async function punish({ groupId, m, sender, type, warnText, kickText }) {
     if (type === 'status') {
-      console.log('PESAN STATUS GRUP:', dump(m))
+      if (DEBUG) console.log('PESAN STATUS GRUP:', dump(m))
       const tryDelete = async (id) => {
         try {
           const res = await sock.sendMessage(groupId, {
@@ -165,7 +182,8 @@ async function start() {
     save()
     const tag = '@' + sender.split('@')[0]
 
-    if (warns[key] <= MAX_WARN) {
+    const maxWarn = type === 'status' ? 0 : MAX_WARN // status grup = langsung kick
+    if (warns[key] <= maxWarn) {
       await sock.sendMessage(groupId, {
         text: warnText(tag, warns[key]),
         mentions: [sender],
@@ -197,8 +215,9 @@ async function start() {
           ''
 
         const isStatus = isGroupStatus(msg)
-        const isLink = LINK_REGEX.test(text)
-        if (!isStatus && !isLink) continue
+        const isChannel = !isStatus && isFromChannel(msg)
+        const isLink = !isStatus && !isChannel && LINK_REGEX.test(text)
+        if (!isStatus && !isChannel && !isLink) continue
 
         const sender = m.key.participant || m.participant
         const meta = await sock.groupMetadata(groupId)
@@ -215,7 +234,7 @@ async function start() {
         const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
         const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
         console.log(
-          `${isStatus ? 'Status grup' : 'Link'} terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`
+          `${isStatus ? 'Status grup' : isChannel ? 'Teruskan saluran' : 'Link'} terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`
         )
 
         // Bot harus admin, dan admin lain dibebaskan
@@ -224,9 +243,15 @@ async function start() {
         if (isStatus) {
           await punish({
             groupId, m, sender, type: 'status',
+            warnText: () => '',
+            kickText: (tag) => `🚫 ${tag} dikeluarkan karena bikin status grup (dilarang di grup ini).`,
+          })
+        } else if (isChannel) {
+          await punish({
+            groupId, m, sender, type: 'saluran',
             warnText: (tag, n) =>
-              `⚠️ ${tag}, dilarang bikin status grup di sini!\nPeringatan ${n}/${MAX_WARN}. Ulangi lagi = kick.`,
-            kickText: (tag) => `🚫 ${tag} dikeluarkan karena spam status grup.`,
+              `⚠️ ${tag}, dilarang teruskan pesan saluran ke grup ini!\nPeringatan ${n}/${MAX_WARN}. Pelanggaran berikutnya akan di-kick.`,
+            kickText: (tag) => `🚫 ${tag} dikeluarkan karena meneruskan pesan saluran berulang kali.`,
           })
         } else {
           await punish({
