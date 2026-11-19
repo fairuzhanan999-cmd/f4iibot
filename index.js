@@ -46,6 +46,35 @@ function isGroupStatus(message) {
   )
 }
 
+// dump struktur pesan (tanpa data biner) buat debugging
+function dump(obj) {
+  return JSON.stringify(
+    obj,
+    (k, v) => {
+      if (v && v.type === 'Buffer') return '[bin]'
+      if (v instanceof Uint8Array) return '[bin]'
+      if (typeof v === 'string' && v.length > 80) return v.slice(0, 80) + '...'
+      return v
+    },
+    1
+  )
+}
+
+// cari id pesan di dalam bungkus status grup (selain id pesan luar)
+function innerKeyIds(message) {
+  const ids = new Set()
+  const wrapper = Object.entries(unwrap(message) || message).find(([k]) =>
+    /^groupStatusMessage/i.test(k)
+  )?.[1]
+  const walk = (o, d = 0) => {
+    if (!o || typeof o !== 'object' || d > 8) return
+    if (o.key?.id) ids.add(o.key.id)
+    for (const v of Object.values(o)) walk(v, d + 1)
+  }
+  walk(wrapper)
+  return [...ids]
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState(`${DATA_DIR}/session`)
   const { version } = await fetchLatestBaileysVersion()
@@ -103,7 +132,21 @@ async function start() {
         if (!botIsAdmin || senderIsAdmin) continue
 
         // hapus status grup
-        await sock.sendMessage(groupId, { delete: m.key })
+        console.log('PESAN STATUS GRUP:', dump(m))
+        const tryDelete = async (id) => {
+          try {
+            const res = await sock.sendMessage(groupId, {
+              delete: { remoteJid: groupId, fromMe: false, id, participant: m.key.participant },
+            })
+            console.log('delete dicoba | id:', id, '| hasil id:', res?.key?.id)
+          } catch (e) {
+            console.error('delete gagal | id:', id, '|', e?.message || e)
+          }
+        }
+        await tryDelete(m.key.id)
+        for (const id of innerKeyIds(m.message)) {
+          if (id !== m.key.id) await tryDelete(id)
+        }
 
         const key = `${groupId}:${sender}`
         warns[key] = (warns[key] || 0) + 1
