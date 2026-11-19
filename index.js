@@ -12,7 +12,7 @@ const pino = require('pino')
 const fs = require('fs')
 
 const MAX_WARN = 1 // 0 = langsung kick
-const DATA_DIR = '.'
+const DATA_DIR = fs.existsSync('/data') ? '/data' : '.' // Railway Volume di /data
 const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
 const DEBUG = false
 fs.mkdirSync(DATA_DIR, { recursive: true })
