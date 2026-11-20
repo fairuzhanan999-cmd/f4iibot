@@ -3,7 +3,9 @@
 // 2) Anti Status Grup : status grup dari non-admin -> langsung kick
 // 3) Anti Saluran     : pesan teruskan dari saluran (channel) dihapus
 // 4) Anti Kudeta      : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
-// Anti-Link & Anti Saluran: hapus pesan + warn (tanpa kick)
+// 5) Anti Mention     : tag massal (banyak orang / @semua) -> hapus + warn
+// 6) Anti Spam        : kirim pesan beruntun / pesan sama berulang -> hapus + warn
+// Anti-Link, Anti Saluran, Anti Mention, Anti Spam: hapus pesan + warn (tanpa kick)
 // Anti Kudeta: warn 1x, berikutnya diturunin dari admin
 // Admin kebal (kecuali anti kudeta)
 // Jalankan: node index.js (login pairing code ke nomor bot)
@@ -23,7 +25,12 @@ const fs = require('fs')
 const DATA_DIR = fs.existsSync('/data') ? '/data' : '.' // Railway Volume di /data
 const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
 const DEBUG = false
-const MAX_WARN = 1 // jumlah peringatan sebelum kick
+const MAX_WARN = 1 // jumlah peringatan sebelum kick (dipakai anti kudeta)
+const MENTION_LIMIT = 5 // tag >= segini orang dalam 1 pesan = anti mention
+const SPAM_MAX = 5 // lebih dari segini pesan ...
+const SPAM_WINDOW = 8000 // ... dalam waktu segini (ms) = spam
+const DUP_MAX = 3 // pesan teks yang sama segini kali dalam window = spam
+const SPAM_WARN_COOLDOWN = 30000 // jeda antar warn spam (ms) biar bot ga ikut spam
 fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
@@ -89,6 +96,47 @@ function isFromChannel(message) {
     return false
   }
   return walk(message)
+}
+
+// hitung jumlah orang yang ditag dalam 1 pesan (reply/quote diabaikan)
+function countMentions(message) {
+  let max = 0
+  const walk = (o, d = 0) => {
+    if (!o || typeof o !== 'object' || d > 10) return
+    if (Array.isArray(o.mentionedJid)) max = Math.max(max, new Set(o.mentionedJid).size)
+    if (o.nonJidMentions > 0) max = Math.max(max, MENTION_LIMIT) // @semua / tag massal
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'quotedMessage') continue
+      walk(v, d + 1)
+    }
+  }
+  walk(message)
+  return max
+}
+
+// pelacak spam: pesan beruntun & pesan sama berulang
+const spamLog = new Map()
+const spamWarnAt = new Map()
+setInterval(() => {
+  const now = Date.now()
+  for (const [k, arr] of spamLog) if (!arr.length || now - arr[arr.length - 1].t > SPAM_WINDOW) spamLog.delete(k)
+}, 60000).unref()
+
+const CONTENT_TYPES = [
+  'conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'stickerMessage',
+  'audioMessage', 'documentMessage', 'contactMessage', 'locationMessage', 'pollCreationMessage',
+]
+function trackSpam(groupId, sender, message, text) {
+  const inner = unwrap(message) || message
+  if (!CONTENT_TYPES.some((t) => inner[t])) return false // abaikan reaksi, protokol, dll
+  const now = Date.now()
+  const key = `${groupId}:${String(sender).split(':')[0]}`
+  const arr = (spamLog.get(key) || []).filter((x) => now - x.t < SPAM_WINDOW)
+  const sig = (text || '').trim().toLowerCase()
+  arr.push({ t: now, sig })
+  spamLog.set(key, arr)
+  const dup = sig ? arr.filter((x) => x.sig === sig).length : 0
+  return arr.length > SPAM_MAX || dup >= DUP_MAX
 }
 
 // nama pembungkus status grup (groupStatusMessage / groupStatusMessageV2)
@@ -160,7 +208,7 @@ async function start() {
     }
   })
 
-  // hapus pesan; status grup = langsung kick, link/saluran = warn saja
+  // hapus pesan; status grup = langsung kick, lainnya = warn saja
   async function punish({ groupId, m, sender, type, warnText, kickText }) {
     if (type === 'status') {
       if (DEBUG) console.log('PESAN STATUS GRUP:', dump(m))
@@ -211,7 +259,12 @@ async function start() {
       return
     }
 
-    // link & saluran: hapus pesan + warn saja (tanpa kick)
+    // link, saluran, mention, spam: hapus pesan + warn saja (tanpa kick)
+    if (type === 'spam') {
+      const k = `${groupId}:${sender}`
+      if (Date.now() - (spamWarnAt.get(k) || 0) < SPAM_WARN_COOLDOWN) return // pesan tetap dihapus, warn ga diulang
+      spamWarnAt.set(k, Date.now())
+    }
     await sock.sendMessage(groupId, { text: warnText(tag), mentions: [sender] })
   }
 
@@ -233,12 +286,15 @@ async function start() {
           msg.videoMessage?.caption ||
           ''
 
+        const sender = m.key.participant || m.participant
         const isStatus = isGroupStatus(msg)
         const isChannel = !isStatus && isFromChannel(msg)
-        const isLink = !isStatus && !isChannel && LINK_REGEX.test(text)
-        if (!isStatus && !isChannel && !isLink) continue
+        const isMention = !isStatus && !isChannel && countMentions(msg) >= MENTION_LIMIT
+        const isLink = !isStatus && !isChannel && !isMention && LINK_REGEX.test(text)
+        const isSpam = !isStatus && trackSpam(groupId, sender, msg, text)
+        if (!isStatus && !isChannel && !isMention && !isLink && !isSpam) continue
 
-        const sender = m.key.participant || m.participant
+        const type = isStatus ? 'status' : isChannel ? 'saluran' : isMention ? 'mention' : isLink ? 'link' : 'spam'
         const meta = await sock.groupMetadata(groupId)
 
         // Cocokkan ID lewat nomor/LID supaya aman di grup format baru
@@ -253,7 +309,7 @@ async function start() {
         const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
         const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
         console.log(
-          `${isStatus ? 'Status grup' : isChannel ? 'Teruskan saluran' : 'Link'} terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`
+          `${type} terdeteksi | bot admin: ${botIsAdmin} | pengirim admin: ${senderIsAdmin}`
         )
 
         // Bot harus admin, dan admin lain dibebaskan
@@ -269,10 +325,20 @@ async function start() {
             groupId, m, sender, type: 'saluran',
             warnText: (tag) => `⚠️ ${tag}, dilarang teruskan pesan saluran ke grup ini!`,
           })
-        } else {
+        } else if (isMention) {
+          await punish({
+            groupId, m, sender, type: 'mention',
+            warnText: (tag) => `⚠️ ${tag}, dilarang tag massal / mention banyak orang di grup ini!`,
+          })
+        } else if (isLink) {
           await punish({
             groupId, m, sender, type: 'link',
             warnText: (tag) => `⚠️ ${tag}, dilarang kirim link di grup ini!`,
+          })
+        } else {
+          await punish({
+            groupId, m, sender, type: 'spam',
+            warnText: (tag) => `⚠️ ${tag}, dilarang spam di grup ini! Pelan-pelan kirim pesannya.`,
           })
         }
       } catch (e) {
@@ -368,6 +434,10 @@ async function start() {
     } catch (e) {
       console.error('Error anti kudeta:', e?.message || e)
     }
+  })
+}
+
+start()
   })
 }
 
