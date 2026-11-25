@@ -185,8 +185,8 @@ function innerKeyIds(message) {
 // Baileys belum punya field ini, jadi encoder protobuf-nya di-patch saat runtime (patchSoundStickerProto).
 // Sticker bersuara cuma tampil (ikon speaker) di WhatsApp versi terbaru.
 const SND_GROUP_CODES = ['HZZlLANAYLQ2F3JH4tPW47', 'Fe7n7b1OH0YFC2WDyF9npt'] // kode dari link undangan grup target (2 grup)
-const SND_ASL_SECONDS = 5 // durasi maksimal /asl (video + suaranya)
-const SND_VIDEO_SECONDS = 8 // durasi visual maksimal /as kalau medianya video
+const SND_ASL_SECONDS = 10 // durasi maksimal /asl (video + suaranya)
+const SND_VIDEO_SECONDS = 10 // durasi visual maksimal /as kalau medianya video
 const SND_AUDIO_SECONDS = 10 // durasi audio maksimal
 const SND_MAX_INPUT_MB = 20
 const SND_MAX_WEBP_KB = 400 // batas ukuran sticker animasi
@@ -306,7 +306,7 @@ async function sndWithTmp(fn) {
 const SND_FIT = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba'
 async function sndAnimatedWebp(inp, out, secs) {
   // compression_level 3 (bukan 6): hasil hampir sama tapi ~4x lebih cepat — penting buat server kecil
-  for (const [fps, q, dur] of [[12, 40, secs], [10, 30, secs], [8, 20, secs], [8, 10, Math.min(secs, 4)], [6, 10, Math.min(secs, 3)]]) {
+  for (const [fps, q, dur] of [[12, 40, secs], [10, 30, secs], [8, 20, secs], [8, 10, secs], [6, 8, secs], [6, 8, Math.min(secs, 6)], [5, 8, Math.min(secs, 4)]]) {
     await sndRun(['-y', '-t', String(dur), '-i', inp, '-an', '-sn', '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '3', '-loop', '0', '-vsync', '0', out])
     if (fs.statSync(out).size <= SND_MAX_WEBP_KB * 1024) return
   }
