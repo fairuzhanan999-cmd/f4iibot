@@ -256,7 +256,7 @@ function patchSoundStickerProto() {
 patchSoundStickerProto()
 
 // ── ffmpeg ──
-function sndRun(args, timeoutMs = 90000) {
+function sndRun(args, timeoutMs = 240000) {
   return new Promise((resolve, reject) => {
     const p = sndSpawn(SND_FFMPEG, ['-hide_banner', '-loglevel', 'error', ...args])
     let err = ''
@@ -304,8 +304,9 @@ async function sndWithTmp(fn) {
 }
 const SND_FIT = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
 async function sndAnimatedWebp(inp, out, secs) {
-  for (const [fps, q] of [[15, 45], [12, 35], [10, 25], [8, 15]]) {
-    await sndRun(['-y', '-t', String(secs), '-i', inp, '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '6', '-loop', '0', '-an', '-vsync', '0', out])
+  // compression_level 3 (bukan 6): hasil hampir sama tapi ~4x lebih cepat — penting buat server kecil
+  for (const [fps, q, dur] of [[12, 40, secs], [10, 30, secs], [8, 20, secs], [8, 10, Math.min(secs, 4)], [6, 10, Math.min(secs, 3)]]) {
+    await sndRun(['-y', '-t', String(dur), '-i', inp, '-an', '-sn', '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '3', '-loop', '0', '-vsync', '0', out])
     if (fs.statSync(out).size <= SND_MAX_WEBP_KB * 1024) return
   }
   throw new Error('sticker animasi kebesaran')
@@ -455,7 +456,7 @@ async function handleSoundSticker(sock, m, groupId, text) {
       if (!r.ogg) await reply('🔇 Videonya tidak punya suara, jadi stickernya biasa.')
     } catch (e) {
       console.error('/asl gagal |', e?.message || e)
-      await reply('❌ Gagal memproses video.')
+      await reply('❌ Gagal memproses video.\n(' + String(e?.message || e).slice(0, 150) + ')')
     }
     return true
   }
@@ -481,7 +482,7 @@ async function handleSoundSticker(sock, m, groupId, text) {
       await sndSend(sock, groupId, m, r)
     } catch (e) {
       console.error('/as gagal |', e?.message || e)
-      await reply('❌ Gagal memproses. Coba media/audio lain.')
+      await reply('❌ Gagal memproses. Coba media/audio lain.\n(' + String(e?.message || e).slice(0, 150) + ')')
     }
   } else {
     sndPending.set(key, { kind, target, at: Date.now() })
