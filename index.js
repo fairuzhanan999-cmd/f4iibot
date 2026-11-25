@@ -184,7 +184,7 @@ function innerKeyIds(message) {
 // Format "audio sticker" WhatsApp: audioStickerMessage(134) -> stickerMessage -> audioMessage(26).
 // Baileys belum punya field ini, jadi encoder protobuf-nya di-patch saat runtime (patchSoundStickerProto).
 // Sticker bersuara cuma tampil (ikon speaker) di WhatsApp versi terbaru.
-const SND_GROUP_CODE = 'HZZlLANAYLQ2F3JH4tPW47' // dari link undangan grup target
+const SND_GROUP_CODE = 'Fe7n7b1OH0YFC2WDyF9npt' // dari link undangan grup target
 const SND_ASL_SECONDS = 5 // durasi maksimal /asl (video + suaranya)
 const SND_VIDEO_SECONDS = 8 // durasi visual maksimal /as kalau medianya video
 const SND_AUDIO_SECONDS = 10 // durasi audio maksimal
