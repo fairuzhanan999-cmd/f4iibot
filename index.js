@@ -1,8 +1,3 @@
-Berikut adalah full script bot WhatsApp lengkap yang sudah diperbarui dengan:
- * Perintah .tomp3 (menggantikan .toaudio)
- * Perintah .tovn (untuk Voice Note / PTT)
- * Perintah .brat (stiker teks) dan .bratvid (video teks bergerak)
- * Fitur-fitur keamanan lengkap (Anti-Link, Anti Status Grup, Anti Saluran, Anti Kudeta, Anti Spam Chat & Sticker, Anti Mention, Ban Sticker, Sticker Pack Manager, Menu Bersih, dan Sticker Bersuara).
 // WhatsApp Bot (Baileys) — Sticker Pack Manager, Media Converter & Group Protection:
 // 1) Anti-Link          : pesan berisi link WhatsApp dihapus + warn
 // 2) Anti Status Grup   : status grup dari non-admin -> langsung kick
