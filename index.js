@@ -1,13 +1,13 @@
-// WhatsApp Bot (Baileys) — 7 fitur:
-// 1) Anti-Link        : pesan berisi link dihapus
-// 2) Anti Status Grup : status grup dari non-admin -> langsung kick
-// 3) Anti Saluran     : pesan teruskan dari saluran (channel) dihapus
-// 4) Anti Kudeta      : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
-// 5) Anti Mention     : tag massal (banyak orang / @semua) -> hapus + warn
-// 6) Anti Spam        : kirim pesan beruntun / pesan sama berulang -> hapus + warn
-// 7) Sticker Bersuara : .sa & .sac (khusus 2 grup, bisa dipakai siapa saja) — antrean terpisah per grup
-// Anti-Link, Anti Saluran, Anti Mention, Anti Spam: hapus pesan + warn (tanpa kick)
-// Anti Kudeta: warn 1x, berikutnya diturunin dari admin
+// WhatsApp Bot (Baileys) — 8 fitur:
+// 1) Anti-Link          : pesan berisi link WhatsApp dihapus + warn
+// 2) Anti Status Grup   : status grup dari non-admin -> langsung kick
+// 3) Anti Saluran       : pesan teruskan dari saluran (channel) dihapus + warn
+// 4) Anti Kudeta        : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
+// 5) Anti Mention       : tag massal (banyak orang / @semua) -> hapus + warn
+// 6) Anti Spam Chat     : kirim chat beruntun / teks sama berulang -> langsung hapus (kedua kalinya langsung hapus)
+// 7) Anti Spam Sticker  : kirim stiker beruntun / stiker sama berulang -> langsung hapus (kedua kalinya langsung hapus)
+// 8) Sticker Bersuara   : .sa & .sac (khusus 3 grup, sistem antrean/queue masing-masing per grup, support foto/slideshow)
+// + /bansticker & /unbansticker (admin): ban orang dari kirim stiker apapun & hapus semua pesan stikernya
 // Admin kebal (kecuali anti kudeta)
 // Jalankan: node index.js (login pairing code ke nomor bot)
 
@@ -28,11 +28,20 @@ const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
 const DEBUG = false
 const MAX_WARN = 1 // jumlah peringatan sebelum kick (dipakai anti kudeta)
 const MENTION_LIMIT = 5 // tag >= segini orang dalam 1 pesan = anti mention
-const SPAM_MAX = 5 // lebih dari segini pesan ...
-const SPAM_WINDOW = 8000 // ... dalam waktu segini (ms) = spam
-const DUP_MAX = 2 // pesan teks / stiker yang sama segini kali dalam DUP_WINDOW = dihapus
-const DUP_WINDOW = 30000 // (ms)
-const SPAM_WARN_COOLDOWN = 30000 // jeda antar warn spam (ms) biar bot ga ikut spam
+
+// Pengaturan Anti Spam Chat (kedua kalinya langsung hapus)
+const CHAT_SPAM_MAX = 5 // > 5 chat dalam 8 detik = flood chat
+const CHAT_SPAM_WINDOW = 8000
+const CHAT_DUP_MAX = 2 // teks sama >= 2x (kedua kalinya) dalam 30 detik = langsung hapus
+const CHAT_DUP_WINDOW = 30000
+
+// Pengaturan Anti Spam Sticker (kedua kalinya langsung hapus)
+const STK_SPAM_MAX = 3 // > 3 stiker dalam 10 detik = flood stiker
+const STK_SPAM_WINDOW = 10000
+const STK_DUP_MAX = 2 // stiker sama >= 2x (kedua kalinya) dalam 30 detik = langsung hapus
+const STK_DUP_WINDOW = 30000
+
+const SPAM_WARN_COOLDOWN = 30000 // jeda antar warn spam (ms) biar bot ga ikut spam (pesan tetap selalu dihapus)
 fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
@@ -57,7 +66,7 @@ function unwrap(msg) {
   return x
 }
 
-// deteksi pesan status grup:
+// deteksi pesan status grup
 function isGroupStatus(message) {
   const layers = [message, unwrap(message)].filter(Boolean)
   if (layers.some((l) => Object.keys(l).some((k) => /^groupStatusMessage/i.test(k)))) return true
@@ -112,31 +121,70 @@ function countMentions(message) {
   return max
 }
 
-// pelacak spam
-const spamLog = new Map()
+// ---------- PELACAK SPAM TERPISAH (CHAT vs STICKER) ----------
+const chatSpamLog = new Map()
+const stickerSpamLog = new Map()
 const spamWarnAt = new Map()
+
 setInterval(() => {
   const now = Date.now()
-  for (const [k, arr] of spamLog) if (!arr.length || now - arr[arr.length - 1].t > DUP_WINDOW) spamLog.delete(k)
+  for (const [k, arr] of chatSpamLog) if (!arr.length || now - arr[arr.length - 1].t > CHAT_DUP_WINDOW) chatSpamLog.delete(k)
+  for (const [k, arr] of stickerSpamLog) if (!arr.length || now - arr[arr.length - 1].t > STK_DUP_WINDOW) stickerSpamLog.delete(k)
 }, 60000).unref()
 
-const CONTENT_TYPES = [
-  'conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'stickerMessage',
+// Ambil hash unik stiker (mendukung Buffer, Uint8Array, atau base64 string)
+function getStickerSig(stkMsg) {
+  if (!stkMsg) return null
+  const raw = stkMsg.fileSha256 || stkMsg.fileEncSha256
+  if (raw) {
+    if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) return 'sha:' + Buffer.from(raw).toString('base64')
+    if (typeof raw === 'string') return 'sha:' + raw
+    if (typeof raw === 'object') return 'sha:' + Buffer.from(Object.values(raw)).toString('base64')
+  }
+  if (stkMsg.mediaKey) return 'mk:' + Buffer.from(stkMsg.mediaKey).toString('base64')
+  return `dim:${stkMsg.width || 0}x${stkMsg.height || 0}:${stkMsg.fileLength || 0}`
+}
+
+const CHAT_TYPES = [
+  'conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage',
   'audioMessage', 'documentMessage', 'contactMessage', 'locationMessage', 'pollCreationMessage',
 ]
-function trackSpam(groupId, sender, message, text) {
+
+// 1) Anti Spam Chat (kedua kalinya pesan sama / chat beruntun langsung hapus)
+function trackChatSpam(groupId, sender, message, text) {
   const inner = unwrap(message) || message
-  if (!CONTENT_TYPES.some((t) => inner[t])) return false
+  if (inner.stickerMessage) return false
+  if (!CHAT_TYPES.some((t) => inner[t])) return false
+
   const now = Date.now()
   const key = `${groupId}:${String(sender).split(':')[0]}`
-  const arr = (spamLog.get(key) || []).filter((x) => now - x.t < DUP_WINDOW)
-  const stk = inner.stickerMessage?.fileSha256
-  const sig = stk ? 'stk:' + Buffer.from(stk).toString('base64') : (text || '').trim().toLowerCase()
+  const arr = (chatSpamLog.get(key) || []).filter((x) => now - x.t < CHAT_DUP_WINDOW)
+  const sig = (text || '').trim().toLowerCase()
   arr.push({ t: now, sig })
-  spamLog.set(key, arr)
+  chatSpamLog.set(key, arr)
+
   const dup = sig ? arr.filter((x) => x.sig === sig).length : 0
-  if (dup >= DUP_MAX) return 'dup'
-  if (arr.filter((x) => now - x.t < SPAM_WINDOW).length > SPAM_MAX) return 'flood'
+  if (dup >= CHAT_DUP_MAX) return 'chat_dup'
+  if (arr.filter((x) => now - x.t < CHAT_SPAM_WINDOW).length > CHAT_SPAM_MAX) return 'chat_flood'
+  return false
+}
+
+// 2) Anti Spam Sticker (kedua kalinya stiker sama / stiker beruntun langsung hapus)
+function trackStickerSpam(groupId, sender, message) {
+  const inner = unwrap(message) || message
+  const stk = inner.stickerMessage
+  if (!stk) return false
+
+  const now = Date.now()
+  const key = `${groupId}:${String(sender).split(':')[0]}`
+  const arr = (stickerSpamLog.get(key) || []).filter((x) => now - x.t < STK_DUP_WINDOW)
+  const sig = getStickerSig(stk)
+  arr.push({ t: now, sig })
+  stickerSpamLog.set(key, arr)
+
+  const dup = sig ? arr.filter((x) => x.sig === sig).length : 0
+  if (dup >= STK_DUP_MAX) return 'stk_dup'
+  if (arr.filter((x) => now - x.t < STK_SPAM_WINDOW).length > STK_SPAM_MAX) return 'stk_flood'
   return false
 }
 
@@ -175,15 +223,18 @@ function innerKeyIds(message) {
   return [...ids]
 }
 
-// ═══════════════ STICKER BERSUARA (.sa & .sac) — khusus 2 grup ═══════════════
-const SND_GROUP_CODES = ['CDDqElnh6qq2gXKp7Tr87P', 'HZZlLANAYLQ2F3JH4tPW47'] // Kode undangan 2 grup target
+// ═══════════════ STICKER BERSUARA (.sa & .sac) — khusus 3 grup ═══════════════
+const SND_GROUP_CODES = [
+  'CDDqElnh6qq2gXKp7Tr87P', // GB Stiker Audio¹
+  'HWW2GsA6m2bIfWtZmpzO6s', // GB Stiker Audio²
+  'HZZlLANAYLQ2F3JH4tPW47', // GB Percobaan
+]
 const SND_ASL_SECONDS = 10
 const SND_VIDEO_SECONDS = 10
 const SND_AUDIO_SECONDS = 10
 const SND_MAX_INPUT_MB = 20
 const SND_MAX_WEBP_KB = 500
 const SND_PENDING_TTL = 3 * 60 * 1000
-const SND_COOLDOWN = 12000 // Jeda waktu antar penggunaan (cooldown)
 
 const sndOs = require('os')
 const sndPath = require('path')
@@ -278,11 +329,24 @@ function sndProbe(file) {
   })
 }
 
-let sndChain = Promise.resolve()
-function sndEnqueue(fn) {
-  const run = sndChain.then(fn)
-  sndChain = run.catch(() => {})
-  return run
+// ── SISTEM ANTREAN (QUEUE) MASING-MASING PER GRUP ──
+const sndGroupQueues = new Map()
+function sndEnqueueGroup(groupId, fn) {
+  if (!sndGroupQueues.has(groupId)) {
+    sndGroupQueues.set(groupId, { chain: Promise.resolve(), count: 0 })
+  }
+  const q = sndGroupQueues.get(groupId)
+  const position = q.count
+  q.count++
+  const run = q.chain.then(async () => {
+    try {
+      return await fn()
+    } finally {
+      q.count = Math.max(0, q.count - 1)
+    }
+  })
+  q.chain = run.catch(() => {})
+  return { promise: run, position }
 }
 
 async function sndWithTmp(fn) {
@@ -335,55 +399,73 @@ function sndMaxVolume(file) {
   })
 }
 
-function sndFromVideo(videoBuf) {
-  return sndEnqueue(() =>
-    sndWithTmp(async (dir) => {
-      const inp = sndPath.join(dir, 'in.bin')
-      const webp = sndPath.join(dir, 'o.webp')
-      const ogg = sndPath.join(dir, 'o.ogg')
-      fs.writeFileSync(inp, videoBuf)
-      const info = await sndProbe(inp)
-      if (!info.video) throw new Error('ini bukan video (tidak ada gambarnya)')
-      await sndAnimatedWebp(inp, webp, SND_ASL_SECONDS)
-      if (!info.audio) return { webp: fs.readFileSync(webp), ogg: null, seconds: 0, animated: true, reason: 'novoice' }
-      const src = await sndOpus(inp, ogg, SND_AUDIO_SECONDS)
-      const vol = await sndMaxVolume(ogg)
-      if (src < 0.3 || (vol !== null && vol < -50)) return { webp: fs.readFileSync(webp), ogg: null, seconds: 0, animated: true, reason: 'silent' }
+// .sa : video atau foto/slideshow -> { webp, ogg (null kalau tanpa suara), seconds, animated }
+function sndFromMedia(media) {
+  return sndWithTmp(async (dir) => {
+    const inp = sndPath.join(dir, 'in.bin')
+    const webp = sndPath.join(dir, 'o.webp')
+    const ogg = sndPath.join(dir, 'o.ogg')
+    fs.writeFileSync(inp, media.buf)
+
+    if (media.type === 'image') {
+      await sndStaticWebp(inp, webp)
       const webpBuf = fs.readFileSync(webp)
-      return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_AUDIO_SECONDS, animated: sndIsAnimatedWebp(webpBuf) }
-    })
-  )
+      if (!media.audioBuf) {
+        return { webp: webpBuf, ogg: null, seconds: 0, animated: false, reason: 'novoice' }
+      }
+      const audInp = sndPath.join(dir, 'aud.bin')
+      fs.writeFileSync(audInp, media.audioBuf)
+      if (!(await sndProbe(audInp)).audio) {
+        return { webp: webpBuf, ogg: null, seconds: 0, animated: false, reason: 'novoice' }
+      }
+      const src = await sndOpus(audInp, ogg, SND_AUDIO_SECONDS)
+      const vol = await sndMaxVolume(ogg)
+      if (src < 0.3 || (vol !== null && vol < -50)) {
+        return { webp: webpBuf, ogg: null, seconds: 0, animated: false, reason: 'silent' }
+      }
+      return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_AUDIO_SECONDS, animated: false }
+    }
+
+    const info = await sndProbe(inp)
+    if (!info.video) throw new Error('media tidak memiliki gambar/video')
+    await sndAnimatedWebp(inp, webp, SND_ASL_SECONDS)
+    if (!info.audio) return { webp: fs.readFileSync(webp), ogg: null, seconds: 0, animated: true, reason: 'novoice' }
+    const src = await sndOpus(inp, ogg, SND_AUDIO_SECONDS)
+    const vol = await sndMaxVolume(ogg)
+    if (src < 0.3 || (vol !== null && vol < -50)) return { webp: fs.readFileSync(webp), ogg: null, seconds: 0, animated: true, reason: 'silent' }
+    const webpBuf = fs.readFileSync(webp)
+    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_AUDIO_SECONDS, animated: sndIsAnimatedWebp(webpBuf) }
+  })
 }
 
+// .sacmedia + .sacaudio : media apapun + audio -> { webp, ogg, seconds, animated }
 function sndMerge(media, audioBuf) {
-  return sndEnqueue(() =>
-    sndWithTmp(async (dir) => {
-      const med = sndPath.join(dir, 'med.bin')
-      const aud = sndPath.join(dir, 'aud.bin')
-      const webp = sndPath.join(dir, 'o.webp')
-      const ogg = sndPath.join(dir, 'o.ogg')
-      fs.writeFileSync(med, media.buf)
-      fs.writeFileSync(aud, audioBuf)
-      if (!(await sndProbe(aud)).audio) throw new Error('sumber suara tidak punya audio')
-      let animated = false
-      let webpBuf
-      if (media.type === 'sticker') {
-        webpBuf = media.buf
-        animated = sndIsAnimatedWebp(webpBuf)
-      } else if (media.type === 'video') {
-        if (!(await sndProbe(med)).video) throw new Error('ini bukan video (tidak ada gambarnya)')
-        await sndAnimatedWebp(med, webp, SND_VIDEO_SECONDS)
-        webpBuf = fs.readFileSync(webp)
-        animated = sndIsAnimatedWebp(webpBuf)
-      } else {
-        await sndStaticWebp(med, webp)
-        webpBuf = fs.readFileSync(webp)
-      }
-      const src = await sndOpus(aud, ogg, SND_AUDIO_SECONDS)
-      if (src < 0.3) throw new Error('audionya terlalu pendek / hening')
-      return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_AUDIO_SECONDS, animated }
-    })
-  )
+  return sndWithTmp(async (dir) => {
+    const med = sndPath.join(dir, 'med.bin')
+    const aud = sndPath.join(dir, 'aud.bin')
+    const webp = sndPath.join(dir, 'o.webp')
+    const ogg = sndPath.join(dir, 'o.ogg')
+    fs.writeFileSync(med, media.buf)
+    fs.writeFileSync(aud, audioBuf)
+    if (!(await sndProbe(aud)).audio) throw new Error('sumber suara tidak punya audio')
+    let animated = false
+    let webpBuf
+    if (media.type === 'sticker') {
+      webpBuf = media.buf
+      animated = sndIsAnimatedWebp(webpBuf)
+    } else if (media.type === 'video') {
+      if (!(await sndProbe(med)).video) throw new Error('ini bukan video (tidak ada gambarnya)')
+      await sndAnimatedWebp(med, webp, SND_VIDEO_SECONDS)
+      webpBuf = fs.readFileSync(webp)
+      animated = sndIsAnimatedWebp(webpBuf)
+    } else {
+      await sndStaticWebp(med, webp)
+      webpBuf = fs.readFileSync(webp)
+    }
+    const src = await sndOpus(aud, ogg, SND_AUDIO_SECONDS)
+    if (src < 0.3) throw new Error('audionya terlalu pendek / hening')
+    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_AUDIO_SECONDS, animated }
+  })
 }
 
 async function sndSend(sock, jid, quoted, { webp, ogg, seconds, animated }) {
@@ -446,19 +528,16 @@ function sndQuotedText(m) {
 
 function sndFriendly(e) {
   const t = String(e?.message || e)
-  if (/Unsupported URL/i.test(t) && /\/photo\//i.test(t)) return 'Link foto / slideshow belum didukung, kirim link *video*.'
-  if (/10231|not available|unavailable|removed|deleted/i.test(t)) return 'Video tidak tersedia (dihapus / diblokir wilayah / privat).'
-  if (/Unsupported URL/i.test(t)) return 'Link ini belum didukung.'
-  if (/private|login|sign in|cookies|age/i.test(t)) return 'Video privat / butuh login.'
-  if (/larger than|max-filesize|terlalu besar/i.test(t)) return `Video terlalu besar (maks ${SND_MAX_INPUT_MB} MB).`
+  if (/10231|not available|unavailable|removed|deleted/i.test(t)) return 'Video/media tidak tersedia (dihapus / diblokir wilayah / privat).'
+  if (/private|login|sign in|cookies|age/i.test(t)) return 'Konten privat / butuh login.'
+  if (/larger than|max-filesize|terlalu besar/i.test(t)) return `File terlalu besar (maks ${SND_MAX_INPUT_MB} MB).`
   if (/does not pass filter|duration/i.test(t)) return 'Video terlalu panjang (maks 15 menit).'
-  if (/timeout/i.test(t)) return 'Prosesnya kelamaan (timeout), coba video yang lebih pendek.'
+  if (/timeout/i.test(t)) return 'Prosesnya kelamaan (timeout), coba file yang lebih pendek.'
   const line = t.split('\n').map((x) => x.trim()).filter(Boolean).pop() || t
   return line.slice(0, 140)
 }
 
 const sndPending = new Map()
-const sndLast = new Map()
 const sndTargetGroups = new Map()
 
 async function sndGroups(sock) {
@@ -516,100 +595,293 @@ async function sndEnsureYtDlp() {
   return bin
 }
 
-async function sndDownloadLink(url) {
-  if (!(await sndSafeUrl(url))) throw new Error('link tidak valid / tidak diizinkan')
-  const bin = await sndEnsureYtDlp()
-  return sndWithTmp(
-    (dir) =>
-      new Promise((resolve, reject) => {
-        const args = [
-          '--no-playlist', '--no-warnings', '--no-progress', '--socket-timeout', '20',
-          '--max-filesize', SND_MAX_INPUT_MB + 'M', '--match-filter', 'duration<=900',
-          '-f', 'b[height<=480]/bv*[height<=480]+ba/b[height<=720]/b/bv*+ba', '--concurrent-fragments', '4', '--merge-output-format', 'mp4',
-          ...(sndPath.isAbsolute(SND_FFMPEG) ? ['--ffmpeg-location', SND_FFMPEG] : []),
-          '-o', sndPath.join(dir, 'dl.%(ext)s'), '--', url,
-        ]
-        const p = sndSpawn(bin, args)
-        let err = ''
-        p.stderr.on('data', (d) => (err += d))
-        const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('unduh timeout')) }, 150000)
-        p.on('error', (e) => { clearTimeout(t); reject(e) })
-        p.on('close', (code) => {
-          clearTimeout(t)
-          const f = fs.readdirSync(dir).find((x) => x.startsWith('dl.'))
-          if (code === 0 && f) return resolve(fs.readFileSync(sndPath.join(dir, f)))
-          const line = err.split('\n').filter((x) => /ERROR/.test(x)).pop() || err.slice(-150)
-          reject(new Error('gagal unduh: ' + line.replace(/^ERROR:\s*/, '').slice(0, 140)))
-        })
+// Fallback pengunduh foto/slideshow TikTok, IG, atau halaman web (og:image / tikwm)
+async function sndDownloadPhotoFallback(url) {
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+
+  // 1. Jika link TikTok (termasuk /photo/ atau vt.tiktok.com) -> pakai API publik tikwm.com
+  if (/tiktok\.com/i.test(url)) {
+    try {
+      const apiRes = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`, {
+        headers: { 'User-Agent': UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(25000),
       })
-  )
+      if (apiRes.ok) {
+        const json = await apiRes.json()
+        const data = json?.data
+        if (data) {
+          // Slideshow foto TikTok memiliki array `images` + audio latar `music`
+          if (Array.isArray(data.images) && data.images.length > 0) {
+            const imgRes = await fetch(data.images[0], { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(25000) })
+            if (imgRes.ok) {
+              const buf = Buffer.from(await imgRes.arrayBuffer())
+              let audioBuf = null
+              if (data.music) {
+                try {
+                  const audRes = await fetch(data.music, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(25000) })
+                  if (audRes.ok) audioBuf = Buffer.from(await audRes.arrayBuffer())
+                } catch {}
+              }
+              return { buf, type: 'image', animated: false, audioBuf }
+            }
+          }
+          // Jika video TikTok gagal di yt-dlp, bisa fallback ke video tikwm
+          if (data.play) {
+            const vidRes = await fetch(data.play, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(40000) })
+            if (vidRes.ok) {
+              const buf = Buffer.from(await vidRes.arrayBuffer())
+              return { buf, type: 'video', animated: true }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error('TikWM fallback error |', e?.message || e)
+    }
+  }
+
+  // 2. Coba ambil meta og:image dari halaman web (IG / Pinterest / Twitter / dll)
+  try {
+    const pageRes = await fetch(url, {
+      headers: { 'User-Agent': UA, Accept: 'text/html' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20000),
+    })
+    if (pageRes.ok) {
+      const html = await pageRes.text()
+      const m =
+        html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+        html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i)
+      if (m && m[1]) {
+        const imgUrl = m[1].replace(/&amp;/g, '&')
+        const imgRes = await fetch(imgUrl, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(25000) })
+        if (imgRes.ok) {
+          const buf = Buffer.from(await imgRes.arrayBuffer())
+          return { buf, type: 'image', animated: false }
+        }
+      }
+    }
+  } catch (e) {
+    console.error('OG image fallback error |', e?.message || e)
+  }
+
+  return null
 }
 
-// ═══════════════ BAN STICKER ═══════════════
-const BAN_FILE = `${DATA_DIR}/banned-stickers.json`
-const bannedStickers = fs.existsSync(BAN_FILE) ? JSON.parse(fs.readFileSync(BAN_FILE)) : {}
-const saveBanned = () => fs.writeFileSync(BAN_FILE, JSON.stringify(bannedStickers))
-function stickerHashOf(message) {
-  const x = unwrap(message) || message || {}
-  const h = x.stickerMessage?.fileSha256
-  return h ? Buffer.from(h).toString('base64') : null
+// Unduh link video/foto/slideshow (otomatis fallback jika link foto/slideshow)
+async function sndDownloadLink(url) {
+  if (!(await sndSafeUrl(url))) throw new Error('link tidak valid / tidak diizinkan')
+
+  // Jika link mengarah langsung ke file gambar (.jpg / .png / .webp / .gif)
+  if (/\.(jpg|jpeg|png|webp|gif)(\?.*)?$/i.test(url)) {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!res.ok) throw new Error('Gagal mengunduh gambar dari link (HTTP ' + res.status + ')')
+    const buf = Buffer.from(await res.arrayBuffer())
+    const isGif = /\.gif(\?.*)?$/i.test(url) || (res.headers.get('content-type') || '').includes('gif')
+    return { buf, type: isGif ? 'video' : 'image', animated: isGif }
+  }
+
+  // Jika URL jelas mengandung /photo/ (misal TikTok slideshow), langsung pakai fallback foto+musik
+  if (/\/photo\//i.test(url)) {
+    const fb = await sndDownloadPhotoFallback(url)
+    if (fb) return fb
+  }
+
+  const bin = await sndEnsureYtDlp()
+  try {
+    return await sndWithTmp(
+      (dir) =>
+        new Promise((resolve, reject) => {
+          const args = [
+            '--no-playlist', '--no-warnings', '--no-progress',
+            '--socket-timeout', '25',
+            '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            '--geo-bypass',
+            '--max-filesize', SND_MAX_INPUT_MB + 'M',
+            '--match-filter', 'duration<=900',
+            '-f', 'b[height<=480]/bv*[height<=480]+ba/b[height<=720]/b/bv*+ba',
+            '--concurrent-fragments', '4',
+            '--merge-output-format', 'mp4',
+            ...(sndPath.isAbsolute(SND_FFMPEG) ? ['--ffmpeg-location', SND_FFMPEG] : []),
+            '-o', sndPath.join(dir, 'dl.%(ext)s'), '--', url,
+          ]
+          const p = sndSpawn(bin, args)
+          let err = ''
+          p.stderr.on('data', (d) => (err += d))
+          const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('unduh timeout')) }, 150000)
+          p.on('error', (e) => { clearTimeout(t); reject(e) })
+          p.on('close', (code) => {
+            clearTimeout(t)
+            const f = fs.readdirSync(dir).find((x) => x.startsWith('dl.'))
+            if (code === 0 && f) {
+              const buf = fs.readFileSync(sndPath.join(dir, f))
+              const isImg = /\.(jpg|jpeg|png|webp)$/i.test(f)
+              return resolve({ buf, type: isImg ? 'image' : 'video', animated: !isImg })
+            }
+            const line = err.split('\n').filter((x) => /ERROR/.test(x)).pop() || err.slice(-150)
+            reject(new Error('gagal unduh: ' + line.replace(/^ERROR:\s*/, '').slice(0, 140)))
+          })
+        })
+    )
+  } catch (ytErr) {
+    // Jika yt-dlp gagal (misal karena link foto/slideshow atau blokir TikTok/IG), coba fallback foto/slideshow
+    const fb = await sndDownloadPhotoFallback(url)
+    if (fb) return fb
+    throw ytErr
+  }
 }
-const isStickerBanned = (groupId, message) => {
-  const h = stickerHashOf(message)
-  return !!h && (bannedStickers[groupId] || []).includes(h)
+
+// ═══════════════ BAN STICKER (/bansticker, /unbansticker) — BANNED ORANG KIRIM STIKER APAPUN ═══════════════
+// Admin reply pesan orang -> orang itu dibanned dari kirim stiker apapun + semua pesan stikernya dihapus + pesan command dihapus
+const BAN_USERS_FILE = `${DATA_DIR}/banned-sticker-users.json`
+const bannedStickerUsers = fs.existsSync(BAN_USERS_FILE) ? JSON.parse(fs.readFileSync(BAN_USERS_FILE)) : {}
+const saveBannedUsers = () => fs.writeFileSync(BAN_USERS_FILE, JSON.stringify(bannedStickerUsers, null, 2))
+
+// Riwayat key pesan stiker per user di grup (untuk hapus semua pesan yang mengandung stiker saat diban)
+const userStickerHistory = new Map() // `${groupId}:${userNorm}` -> Array<{ key, t }>
+function recordUserStickerMsg(groupId, senderIds, m) {
+  const inner = unwrap(m.message) || m.message || {}
+  if (!inner.stickerMessage) return
+  for (const id of senderIds.filter(Boolean).map(sndNorm)) {
+    const k = `${groupId}:${id}`
+    const list = userStickerHistory.get(k) || []
+    list.push({ key: m.key, t: Date.now() })
+    if (list.length > 100) list.shift() // simpan maksimal 100 pesan stiker terakhir per user
+    userStickerHistory.set(k, list)
+  }
+}
+
+function isUserStickerBanned(groupId, ids) {
+  const list = bannedStickerUsers[groupId] || []
+  const normIds = ids.filter(Boolean).map(sndNorm)
+  return normIds.some((id) => list.includes(id))
 }
 
 async function handleBanSticker(sock, m, groupId, text) {
   const mt = /^[./](bansticker|unbansticker)(?=\s|$)/i.exec(text)
   if (!mt) return false
   const un = mt[1].toLowerCase() === 'unbansticker'
-  const reply = (t) => sock.sendMessage(groupId, { text: t }, { quoted: m })
   const sender = m.key.participant || m.participant
+
   let meta
   try {
     meta = await sock.groupMetadata(groupId)
   } catch {
     return true
   }
-  const isAdminOf = (ids) => meta.participants.some((p) => p.admin && [p.id, p.phoneNumber, p.lid].filter(Boolean).map(sndNorm).some((x) => ids.filter(Boolean).map(sndNorm).includes(x)))
+
+  const allIdsOf = (jids) => {
+    const out = new Set(jids.filter(Boolean).map(sndNorm))
+    for (const p of meta.participants) {
+      const pids = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(sndNorm)
+      if (pids.some((x) => out.has(x))) pids.forEach((x) => out.add(x))
+    }
+    return [...out]
+  }
+
+  const isAdminOf = (ids) => {
+    const normIds = allIdsOf(ids)
+    return meta.participants.some((p) => {
+      if (!p.admin) return false
+      const pids = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(sndNorm)
+      return pids.some((x) => normIds.includes(x))
+    })
+  }
+
+  // Command hanya untuk admin
   if (!isAdminOf([sender, m.key.participantAlt, m.key.participantPn])) {
-    await reply('❌ Khusus admin grup.')
-    return true
+    return true // abaikan jika bukan admin
   }
+
   const ci = sndContext(m.message)
-  const hash = ci?.quotedMessage ? stickerHashOf(ci.quotedMessage) : null
-  if (!hash) {
-    await reply(`Reply *stiker* yang mau ${un ? 'dibuka larangannya' : 'dilarang'} dengan ${mt[0]}`)
+  const targetParticipant = ci?.participant
+  const mentioned = Array.isArray(ci?.mentionedJid) && ci.mentionedJid[0] ? ci.mentionedJid[0] : null
+  const targetJid = targetParticipant || mentioned
+
+  if (!targetJid) {
+    // Hapus pesan command admin juga jika salah pakai, lalu beri petunjuk singkat
+    await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+    await sock.sendMessage(groupId, { text: `Reply pesan orang yang mau di-${un ? 'unban' : 'ban'} stikernya dengan ${mt[0]}` })
     return true
   }
-  const list = (bannedStickers[groupId] ||= [])
+
+  // Hapus pesan command admin (/bansticker atau /unbansticker)
+  await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+
+  const targetAllIds = allIdsOf([targetJid])
+  const list = (bannedStickerUsers[groupId] ||= [])
+
   if (un) {
-    bannedStickers[groupId] = list.filter((h) => h !== hash)
-    saveBanned()
-    await reply('✅ Stiker ini boleh dikirim lagi.')
+    bannedStickerUsers[groupId] = list.filter((id) => !targetAllIds.includes(id))
+    saveBannedUsers()
+    const tag = '@' + sndNorm(targetJid)
+    await sock.sendMessage(groupId, {
+      text: `✅ ${tag} sekarang diperbolehkan mengirim stiker lagi.`,
+      mentions: [targetJid],
+    })
     return true
   }
+
+  // Cek apakah bot admin
   if (!isAdminOf([sock.user?.id, sock.user?.lid])) {
-    await reply('⚠️ Jadiin bot admin dulu supaya bisa menghapus stiker yang dilarang.')
+    await sock.sendMessage(groupId, { text: '⚠️ Jadikan bot admin dulu supaya bisa menghapus pesan stiker.' })
     return true
   }
-  if (!list.includes(hash)) list.push(hash)
-  saveBanned()
-  await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: ci.stanzaId, participant: ci.participant } }).catch(() => {})
-  await reply('🚫 Stiker ini dilarang di grup ini. Kalau dikirim lagi akan dihapus.')
+
+  // Jangan ban sesama admin
+  if (isAdminOf(targetAllIds)) {
+    await sock.sendMessage(groupId, { text: '❌ Tidak bisa ban stiker sesama admin grup.' })
+    return true
+  }
+
+  // Simpan semua identitas (LID & nomor HP) target ke daftar banned sticker grup ini
+  for (const id of targetAllIds) {
+    if (!list.includes(id)) list.push(id)
+  }
+  saveBannedUsers()
+
+  // Hapus pesan yang di-reply jika mengandung stiker
+  if (ci?.quotedMessage && sndDescribe(ci.quotedMessage)?.type === 'sticker' && ci.stanzaId) {
+    await sock.sendMessage(groupId, {
+      delete: { remoteJid: groupId, fromMe: false, id: ci.stanzaId, participant: targetParticipant },
+    }).catch(() => {})
+  }
+
+  // Hapus SEMUA riwayat pesan dari orang tersebut yang mengandung stiker di grup ini
+  const keysToDelete = new Map()
+  for (const id of targetAllIds) {
+    const hist = userStickerHistory.get(`${groupId}:${id}`) || []
+    for (const item of hist) {
+      if (item?.key?.id) keysToDelete.set(item.key.id, item.key)
+    }
+    userStickerHistory.delete(`${groupId}:${id}`)
+  }
+
+  for (const msgKey of keysToDelete.values()) {
+    await sock.sendMessage(groupId, { delete: msgKey }).catch(() => {})
+  }
+
+  const tag = '@' + sndNorm(targetJid)
+  await sock.sendMessage(groupId, {
+    text: `🚫 ${tag} telah di-ban dari mengirim stiker apapun di grup ini. Semua pesan stikernya telah dihapus.`,
+    mentions: [targetJid],
+  })
   return true
 }
 
-// ═══════════════ .sa / .sac ═══════════════
+// ═══════════════ .sa / .sac / .sacmedia / .sacaudio ═══════════════
 const SND_CMD_RE = /^[./](sacmedia|sacaudio|sac|sa)(?=\s|$)/i
 const SAC_HELP =
   '*Stiker audio (.sac)* 🔊\n' +
-  'Gabungin media bergerak + audio jadi satu stiker audio (10 detik).\n\n' +
-  '1️⃣ *.sacmedia* — reply / kirim media bergerak (video, GIF, stiker bergerak, foto live) atau .sacmedia <link>\n' +
+  'Gabungin media apa saja (foto, foto live, GIF, video, stiker) + audio jadi satu stiker audio (10 detik).\n\n' +
+  '1️⃣ *.sacmedia* — reply / kirim media apa saja (foto, foto live, GIF, video, stiker) atau .sacmedia <link>\n' +
   '2️⃣ *.sacaudio* — reply / kirim audionya (voice note, file audio, atau video) atau .sacaudio <link>\n\n' +
   'Urutan: *.sacmedia* dulu, baru *.sacaudio*.\n' +
-  'Command bisa dikirim dengan cara *reply* pesannya, atau *langsung kirim* file bareng command-nya (stiker harus lewat reply).\n\n' +
-  '*.sa* — video langsung jadi stiker audio (suara dari videonya). Link sosmed: .sa <link>'
+  'Command bisa dikirim dengan cara *reply* pesannya, atau *langsung kirim* file bareng command-nya.\n\n' +
+  '*.sa* — video atau foto/slideshow langsung jadi stiker audio. Link sosmed: .sa <link>'
 
 async function handleSoundSticker(sock, m, groupId, text) {
   const mt = SND_CMD_RE.exec(text)
@@ -619,9 +891,8 @@ async function handleSoundSticker(sock, m, groupId, text) {
   if (LINK_REGEX.test(text)) return false
 
   const sender = m.key.participant || m.participant
-  // Kunci cooldown terpisah per grup: gabungan groupId + sender
   const userKey = sndNorm(sender)
-  const rateKey = `${groupId}:${userKey}`
+  const pendKey = `${groupId}:${userKey}`
 
   const reply = (t) => sock.sendMessage(groupId, { text: t }, { quoted: m })
   const download = (dl) => baileys.downloadMediaMessage(dl, 'buffer', {}, { logger: sndLogger, reuploadRequest: sock.updateMediaMessage })
@@ -632,7 +903,6 @@ async function handleSoundSticker(sock, m, groupId, text) {
     return true
   }
 
-  const busy = () => Date.now() - (sndLast.get(rateKey) || 0) < SND_COOLDOWN
   const argLink = sndFindUrl(text.slice(mt[0].length))
   const link = argLink || (!target ? sndFindUrl(sndQuotedText(m)) : null)
 
@@ -641,26 +911,40 @@ async function handleSoundSticker(sock, m, groupId, text) {
     return true
   }
 
+  // ── .sa : video / foto / slideshow -> stiker audio (masuk antrean gantian per grup) ──
   if (cmd === 'sa') {
-    const hasVideo = target && target.type === 'video'
-    if (!hasVideo && !link) {
-      await reply('*Cara pakai .sa* (video → stiker audio)\n• Reply video dengan .sa, atau kirim video dengan caption .sa\n• Link sosmed: .sa <link TikTok / IG / YouTube / dll>\nSuara dari videonya ikut jadi stiker (10 detik).')
+    const hasMedia = target && ['video', 'image'].includes(target.type)
+    if (!hasMedia && !link) {
+      await reply('*Cara pakai .sa* (video / foto / slideshow → stiker audio)\n• Reply video/foto dengan .sa, atau kirim video dengan caption .sa\n• Link sosmed: .sa <link TikTok video/slideshow / IG / YouTube / dll>')
       return true
     }
-    if (busy()) { await reply('⏳ Tunggu sebentar ya (antrean grup ini masih cooldown).'); return true }
-    sndLast.set(rateKey, Date.now())
-    await reply(hasVideo ? '⏳ Lagi diproses...' : '⏳ Mengunduh & memproses video...')
-    try {
-      const r = await sndFromVideo(hasVideo ? await download(target.dl) : await sndDownloadLink(link))
-      await sndSend(sock, groupId, m, r)
-      if (!r.ogg) await reply(r.reason === 'silent' ? '🔇 Videonya hening, jadi stikernya biasa tanpa suara.' : '🔇 Videonya tidak punya suara, jadi stikernya biasa.')
-    } catch (e) {
-      console.error('.sa gagal |', e?.message || e)
-      await reply('❌ Gagal memproses.\n' + sndFriendly(e))
+
+    const { promise, position } = sndEnqueueGroup(groupId, async () => {
+      try {
+        const dlRes = hasMedia
+          ? { buf: await download(target.dl), type: target.type, animated: target.type === 'video' }
+          : await sndDownloadLink(link)
+        const r = await sndFromMedia(dlRes)
+        await sndSend(sock, groupId, m, r)
+        if (!r.ogg) {
+          await reply(r.reason === 'silent' ? '🔇 Medianya hening, jadi stikernya biasa tanpa suara.' : '🔇 Medianya tidak punya suara, jadi stikernya biasa.')
+        }
+      } catch (e) {
+        console.error('.sa gagal |', e?.message || e)
+        await reply('❌ Gagal memproses.\n' + sndFriendly(e))
+      }
+    })
+
+    if (position > 0) {
+      await reply(`⏳ Masuk antrean grup ke-${position}. Menunggu giliran sebelumnya selesai dulu ya...`)
+    } else {
+      await reply(hasMedia ? '⏳ Lagi diproses...' : '⏳ Mengunduh & memproses media...')
     }
+    await promise
     return true
   }
 
+  // ── .sacmedia : simpan media APAPUN (foto, foto live, gif, video, sticker) ──
   if (cmd === 'sacmedia') {
     let item = null
     if (target && ['video', 'image', 'sticker'].includes(target.type)) item = { kind: 'media', target }
@@ -668,20 +952,21 @@ async function handleSoundSticker(sock, m, groupId, text) {
     if (!item) {
       await reply(
         target && target.type === 'audio'
-          ? '🎧 Itu audio. Untuk audio pakai *.sacaudio* (setelah .sacmedia).'
-          : '*.sacmedia* — reply / kirim media bergerak (video, GIF, stiker bergerak, foto live) dengan .sacmedia, atau .sacmedia <link>.\nSetelah itu lanjut *.sacaudio*.'
+          ? '🎧 Itu file audio. Untuk audio pakai *.sacaudio* (setelah .sacmedia).'
+          : '*.sacmedia* — reply / kirim media apa saja (foto, foto live, GIF, video, stiker) dengan .sacmedia, atau .sacmedia <link>.\nSetelah itu lanjut *.sacaudio*.'
       )
       return true
     }
-    sndPending.set(rateKey, { item, at: Date.now() })
+    sndPending.set(pendKey, { item, at: Date.now() })
     await reply('✅ Media disimpan.\nSekarang kirim *.sacaudio* — reply audionya, atau kirim audio/video bareng command-nya (atau .sacaudio <link>).')
     return true
   }
 
-  const pend = sndPending.get(rateKey)
+  // ── .sacaudio : ambil audio lalu gabung (masuk antrean gantian per grup) ──
+  const pend = sndPending.get(pendKey)
   if (!pend || Date.now() - pend.at > SND_PENDING_TTL) {
-    sndPending.delete(rateKey)
-    await reply('⚠️ Belum ada media. Pakai *.sacmedia* dulu (reply / kirim video, GIF, stiker bergerak, foto live), baru *.sacaudio*.')
+    sndPending.delete(pendKey)
+    await reply('⚠️ Belum ada media. Pakai *.sacmedia* dulu (reply / kirim foto, foto live, GIF, video, stiker), baru *.sacaudio*.')
     return true
   }
   let audioItem = null
@@ -691,22 +976,38 @@ async function handleSoundSticker(sock, m, groupId, text) {
     await reply('*.sacaudio* — reply audionya (voice note / file audio / video) dengan .sacaudio, atau kirim file bareng command-nya, atau .sacaudio <link>.')
     return true
   }
-  if (busy()) { await reply('⏳ Tunggu sebentar ya (antrean grup ini masih cooldown).'); return true }
-  sndPending.delete(rateKey)
-  sndLast.set(rateKey, Date.now())
-  await reply(pend.item.kind === 'link' || audioItem.kind === 'link' ? '⏳ Mengunduh & memproses...' : '⏳ Lagi diproses...')
-  try {
-    const mi = pend.item
-    const media =
-      mi.kind === 'link'
-        ? { type: 'video', animated: false, buf: await sndDownloadLink(mi.url) }
-        : { type: mi.target.type, animated: mi.target.animated, buf: await download(mi.target.dl) }
-    const audioBuf = audioItem.kind === 'link' ? await sndDownloadLink(audioItem.url) : await download(audioItem.target.dl)
-    await sndSend(sock, groupId, m, await sndMerge(media, audioBuf))
-  } catch (e) {
-    console.error('.sacaudio gagal |', e?.message || e)
-    await reply('❌ Gagal memproses.\n' + sndFriendly(e))
+
+  sndPending.delete(pendKey)
+  const { promise, position } = sndEnqueueGroup(groupId, async () => {
+    try {
+      const mi = pend.item
+      let media
+      if (mi.kind === 'link') {
+        const dl = await sndDownloadLink(mi.url)
+        media = { type: dl.type, animated: dl.animated, buf: dl.buf }
+      } else {
+        media = { type: mi.target.type, animated: mi.target.animated, buf: await download(mi.target.dl) }
+      }
+      let audioBuf
+      if (audioItem.kind === 'link') {
+        const audDl = await sndDownloadLink(audioItem.url)
+        audioBuf = audDl.audioBuf || audDl.buf
+      } else {
+        audioBuf = await download(audioItem.target.dl)
+      }
+      await sndSend(sock, groupId, m, await sndMerge(media, audioBuf))
+    } catch (e) {
+      console.error('.sacaudio gagal |', e?.message || e)
+      await reply('❌ Gagal memproses.\n' + sndFriendly(e))
+    }
+  })
+
+  if (position > 0) {
+    await reply(`⏳ Masuk antrean grup ke-${position}. Menunggu giliran sebelumnya selesai dulu ya...`)
+  } else {
+    await reply(pend.item.kind === 'link' || audioItem.kind === 'link' ? '⏳ Mengunduh & memproses...' : '⏳ Lagi diproses...')
   }
+  await promise
   return true
 }
 
@@ -730,7 +1031,7 @@ async function start() {
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
-      console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran + anti kudeta)')
+      console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran + anti kudeta + antispam chat & sticker)')
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
@@ -787,9 +1088,9 @@ async function start() {
       return
     }
 
-    if (type === 'spam' || type === 'bansticker') {
+    if (type === 'spam_chat' || type === 'spam_sticker' || type === 'bansticker') {
       const k = `${groupId}:${sender}:${type}`
-      if (Date.now() - (spamWarnAt.get(k) || 0) < SPAM_WARN_COOLDOWN) return
+      if (Date.now() - (spamWarnAt.get(k) || 0) < SPAM_WARN_COOLDOWN) return // pesan tetap dihapus, teks warn ga diulang
       spamWarnAt.set(k, Date.now())
     }
     await sock.sendMessage(groupId, { text: warnText(tag), mentions: [sender] })
@@ -804,28 +1105,56 @@ async function start() {
         if (!groupId?.endsWith('@g.us')) continue
 
         const msg = m.message
+        const innerMsg = unwrap(msg) || msg
         const text =
           msg.conversation ||
           msg.extendedTextMessage?.text ||
           msg.imageMessage?.caption ||
           msg.videoMessage?.caption ||
-          (unwrap(msg) || msg).documentMessage?.caption ||
+          innerMsg.documentMessage?.caption ||
           ''
 
-        if (await handleBanSticker(sock, m, groupId, text.trim())) continue
-        if (await handleSoundSticker(sock, m, groupId, text.trim())) continue
-
         const sender = m.key.participant || m.participant
-        const isStatus = isGroupStatus(msg)
-        const isBanned = !isStatus && isStickerBanned(groupId, msg)
-        const isChannel = !isStatus && !isBanned && isFromChannel(msg)
-        const isMention = !isStatus && !isBanned && !isChannel && countMentions(msg) >= MENTION_LIMIT
-        const isLink = !isStatus && !isBanned && !isChannel && !isMention && LINK_REGEX.test(text)
-        const spamKind = !isStatus && trackSpam(groupId, sender, msg, text)
-        const isSpam = !!spamKind
-        if (!isStatus && !isBanned && !isChannel && !isMention && !isLink && !isSpam) continue
+        const senderAllIds = [sender, m.key.participantAlt, m.key.participantPn]
 
-        const type = isStatus ? 'status' : isBanned ? 'bansticker' : isChannel ? 'saluran' : isMention ? 'mention' : isLink ? 'link' : 'spam'
+        // Simpan riwayat pesan stiker untuk fitur /bansticker
+        recordUserStickerMsg(groupId, senderAllIds, m)
+
+        // Command admin /bansticker & /unbansticker
+        if (await handleBanSticker(sock, m, groupId, text.trim())) continue
+
+        // Cek apakah pengirim termasuk user yang diban mengirim stiker di grup ini
+        const isStickerMsg = !!innerMsg.stickerMessage
+        const isUserBannedStk = isStickerMsg && isUserStickerBanned(groupId, senderAllIds)
+
+        // Jika bukan user yang diban stikernya, cek command stiker bersuara (.sa / .sac)
+        if (!isUserBannedStk) {
+          if (await handleSoundSticker(sock, m, groupId, text.trim())) continue
+        }
+
+        const isStatus = isGroupStatus(msg)
+        const isChannel = !isStatus && !isUserBannedStk && isFromChannel(msg)
+        const isMention = !isStatus && !isUserBannedStk && !isChannel && countMentions(msg) >= MENTION_LIMIT
+        const isLink = !isStatus && !isUserBannedStk && !isChannel && !isMention && LINK_REGEX.test(text)
+        const stkSpamKind = !isStatus && !isUserBannedStk && trackStickerSpam(groupId, sender, msg)
+        const chatSpamKind = !isStatus && !isUserBannedStk && !stkSpamKind && trackChatSpam(groupId, sender, msg, text)
+
+        if (!isStatus && !isUserBannedStk && !isChannel && !isMention && !isLink && !stkSpamKind && !chatSpamKind) continue
+
+        const type = isStatus
+          ? 'status'
+          : isUserBannedStk
+            ? 'bansticker'
+            : isChannel
+              ? 'saluran'
+              : isMention
+                ? 'mention'
+                : isLink
+                  ? 'link'
+                  : stkSpamKind
+                    ? 'spam_sticker'
+                    : 'spam_chat'
+
         const meta = await sock.groupMetadata(groupId)
 
         const norm = (j = '') => j.split(':')[0].split('@')[0]
@@ -837,7 +1166,7 @@ async function start() {
           })
 
         const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
-        const senderIsAdmin = isAdmin([sender, m.key.participantAlt, m.key.participantPn])
+        const senderIsAdmin = isAdmin(senderAllIds)
 
         if (!botIsAdmin || senderIsAdmin) continue
 
@@ -846,10 +1175,10 @@ async function start() {
             groupId, m, sender, type: 'status',
             kickText: (tag) => `🚫 ${tag} dikeluarkan karena bikin status grup (dilarang di grup ini).`,
           })
-        } else if (isBanned) {
+        } else if (isUserBannedStk) {
           await punish({
             groupId, m, sender, type: 'bansticker',
-            warnText: (tag) => `⚠️ ${tag}, stiker itu dilarang di grup ini!`,
+            warnText: (tag) => `🚫 ${tag}, kamu dilarang mengirim stiker apapun di grup ini!`,
           })
         } else if (isChannel) {
           await punish({
@@ -866,10 +1195,21 @@ async function start() {
             groupId, m, sender, type: 'link',
             warnText: (tag) => `⚠️ ${tag}, dilarang kirim link di grup ini!`,
           })
+        } else if (stkSpamKind) {
+          await punish({
+            groupId, m, sender, type: 'spam_sticker',
+            warnText: (tag) =>
+              stkSpamKind === 'stk_dup'
+                ? `⚠️ ${tag}, dilarang spam stiker yang sama berulang kali!`
+                : `⚠️ ${tag}, dilarang spam stiker berturut-turut di grup ini!`,
+          })
         } else {
           await punish({
-            groupId, m, sender, type: 'spam',
-            warnText: (tag) => (spamKind === 'dup' ? `⚠️ ${tag}, dilarang kirim pesan / stiker yang sama berulang kali!` : `⚠️ ${tag}, dilarang spam di grup ini! Pelan-pelan kirim pesannya.`),
+            groupId, m, sender, type: 'spam_chat',
+            warnText: (tag) =>
+              chatSpamKind === 'chat_dup'
+                ? `⚠️ ${tag}, dilarang spam teks/pesan yang sama berulang kali!`
+                : `⚠️ ${tag}, dilarang spam chat berturut-turut di grup ini!`,
           })
         }
       } catch (e) {
