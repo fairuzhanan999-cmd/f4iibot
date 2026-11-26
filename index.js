@@ -22,11 +22,13 @@ const {
   DisconnectReason,
   Browsers,
   fetchLatestBaileysVersion,
+  downloadMediaMessage,
 } = require('@whiskeysockets/baileys')
 const baileys = require('@whiskeysockets/baileys')
 const newId = () => (baileys.generateMessageIDV2 || baileys.generateMessageID)()
 const pino = require('pino')
 const fs = require('fs')
+const { exec, spawn } = require('child_process')
 
 const DATA_DIR = fs.existsSync('/data') ? '/data' : '.' // Railway Volume di /data
 const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
@@ -347,7 +349,6 @@ const SND_PENDING_TTL = 3 * 60 * 1000
 
 const sndOs = require('os')
 const sndPath = require('path')
-const { spawn: sndSpawn } = require('child_process')
 let SND_FFMPEG = 'ffmpeg'
 try {
   SND_FFMPEG = require('ffmpeg-static') || 'ffmpeg'
@@ -407,7 +408,7 @@ patchSoundStickerProto()
 
 function sndRun(args, timeoutMs = 240000) {
   return new Promise((resolve, reject) => {
-    const p = sndSpawn(SND_FFMPEG, ['-hide_banner', '-loglevel', 'error', ...args])
+    const p = spawn(SND_FFMPEG, ['-hide_banner', '-loglevel', 'error', ...args])
     let err = ''
     p.stderr.on('data', (d) => (err += d))
     const t = setTimeout(() => {
@@ -427,7 +428,7 @@ function sndRun(args, timeoutMs = 240000) {
 
 function sndProbe(file) {
   return new Promise((resolve) => {
-    const p = sndSpawn(SND_FFMPEG, ['-hide_banner', '-i', file])
+    const p = spawn(SND_FFMPEG, ['-hide_banner', '-i', file])
     let err = ''
     p.stderr.on('data', (d) => (err += d))
     p.on('error', () => resolve({ audio: false, video: false, seconds: 0 }))
@@ -497,7 +498,7 @@ async function sndOpus(inp, out, secs, trimSilence = false) {
 
 function sndMaxVolume(file) {
   return new Promise((resolve) => {
-    const p = sndSpawn(SND_FFMPEG, ['-hide_banner', '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-'])
+    const p = spawn(SND_FFMPEG, ['-hide_banner', '-i', file, '-vn', '-af', 'volumedetect', '-f', 'null', '-'])
     let err = ''
     p.stderr.on('data', (d) => (err += d))
     p.on('error', () => resolve(null))
@@ -824,7 +825,7 @@ async function sndDownloadLink(url) {
             ...(sndPath.isAbsolute(SND_FFMPEG) ? ['--ffmpeg-location', SND_FFMPEG] : []),
             '-o', sndPath.join(dir, 'dl.%(ext)s'), '--', url,
           ]
-          const p = sndSpawn(bin, args)
+          const p = spawn(bin, args)
           let err = ''
           p.stderr.on('data', (d) => (err += d))
           const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('unduh timeout')) }, 150000)
@@ -1258,7 +1259,7 @@ async function handleToCommand(sock, m, groupId, text) {
     mode = (parts[0] || '').toLowerCase()
   }
 
-  const validModes = ['img', 'image', 'foto', 'video', 'vid', 'mp4', 'audio', 'mp3', 'vn', 'gif', 'live']
+  const validModes = ['img', 'image', 'foto', 'video', 'vid', 'mp4', 'audio', 'mp3', 'vn', 'gif', 'live', 'sticker', 's']
   const reply = (t) => sock.sendMessage(groupId, { text: t }, { quoted: m })
 
   if (!validModes.includes(mode)) {
@@ -1294,6 +1295,14 @@ async function handleToCommand(sock, m, groupId, text) {
       await sndWithTmp(async (dir) => {
         const inp = sndPath.join(dir, 'in.bin')
         fs.writeFileSync(inp, mediaData.buf)
+
+        // 0. .to sticker / .to s (Dukungan konversi ke stiker juga dari .to)
+        if (['sticker', 's'].includes(mode)) {
+          await sndStaticWebp(inp, sndPath.join(dir, 'out.webp'))
+          const webpBuf = await injectWebpExif(fs.readFileSync(sndPath.join(dir, 'out.webp')), DEFAULT_PACK_NAME, DEFAULT_PACK_AUTHOR)
+          await sock.sendMessage(groupId, { sticker: webpBuf }, { quoted: m })
+          return
+        }
 
         // 1. .to img
         if (['img', 'image', 'foto'].includes(mode)) {
@@ -1409,7 +1418,7 @@ async function handleToCommand(sock, m, groupId, text) {
           return
         }
 
-        // 5. .to live
+        // 5. .to live (diperbaiki agar aman dari error stream kosong pada gambar statis)
         if (mode === 'live') {
           const outLive = sndPath.join(dir, 'live.mp4')
           if (mediaData.type === 'video' || (mediaData.type === 'sticker' && mediaData.animated)) {
@@ -1421,17 +1430,15 @@ async function handleToCommand(sock, m, groupId, text) {
               '-movflags', '+faststart',
               outLive,
             ])
-          } else if (mediaData.type === 'image' || mediaData.type === 'sticker') {
+          } else {
             await sndRun([
               '-y', '-loop', '1', '-t', '3', '-i', inp,
               '-vf', 'zoompan=z=\'min(zoom+0.0015,1.08)\':d=75:s=720x720,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264',
+              '-c:v', 'libx264', '-an',
               '-pix_fmt', 'yuv420p',
               '-movflags', '+faststart',
               outLive,
             ])
-          } else {
-            throw new Error('Media ini tidak bisa diubah menjadi Live Photo.')
           }
           await sock.sendMessage(
             groupId,
@@ -1685,7 +1692,7 @@ async function start() {
 
         const msg = m.message
         const innerMsg = unwrap(msg) || msg
-        const text =
+        const rawText =
           msg.conversation ||
           msg.extendedTextMessage?.text ||
           msg.imageMessage?.caption ||
@@ -1693,30 +1700,33 @@ async function start() {
           innerMsg.documentMessage?.caption ||
           ''
 
+        // STRICT COMMAND PARSING: Command wajib rapat tanpa spasi setelah titik (contoh: .tovn, .tomp3, .tolive)
+        const text = rawText.trim()
+
         const sender = m.key.participant || m.participant
         const senderAllIds = [sender, m.key.participantAlt, m.key.participantPn]
 
         recordUserStickerMsg(groupId, senderAllIds, m)
 
-        if (await handleMenuCommand(sock, m, groupId, text.trim())) continue
-        if (await handleBanSticker(sock, m, groupId, text.trim())) continue
-        if (await handleSapCommands(sock, m, groupId, text.trim())) continue
-        if (await handleBratCommands(sock, m, groupId, text.trim())) continue
-        if (await handleToCommand(sock, m, groupId, text.trim())) continue
+        if (await handleMenuCommand(sock, m, groupId, text)) continue
+        if (await handleBanSticker(sock, m, groupId, text)) continue
+        if (await handleSapCommands(sock, m, groupId, text)) continue
+        if (await handleBratCommands(sock, m, groupId, text)) continue
+        if (await handleToCommand(sock, m, groupId, text)) continue
 
         const isStickerMsg = !!innerMsg.stickerMessage
-        const isUserBannedStk = isStickerMsg && isUserBannedStk(groupId, senderAllIds)
+        const isUserBannedStk = isStickerMsg && isUserStickerBanned(groupId, senderAllIds)
 
         if (!isUserBannedStk) {
-          if (await handleSoundSticker(sock, m, groupId, text.trim())) continue
+          if (await handleSoundSticker(sock, m, groupId, text)) continue
         }
 
         const isStatus = isGroupStatus(msg)
         const isChannel = !isStatus && !isUserBannedStk && isFromChannel(msg)
         const isMention = !isStatus && !isUserBannedStk && !isChannel && countMentions(msg) >= MENTION_LIMIT
-        const isLink = !isStatus && !isUserBannedStk && !isChannel && !isMention && LINK_REGEX.test(text)
+        const isLink = !isStatus && !isUserBannedStk && !isChannel && !isMention && LINK_REGEX.test(rawText)
         const stkSpamKind = !isStatus && !isUserBannedStk && trackStickerSpam(groupId, sender, msg)
-        const chatSpamKind = !isStatus && !isUserBannedStk && !stkSpamKind && trackChatSpam(groupId, sender, msg, text)
+        const chatSpamKind = !isStatus && !isUserBannedStk && !stkSpamKind && trackChatSpam(groupId, sender, msg, rawText)
 
         if (!isStatus && !isUserBannedStk && !isChannel && !isMention && !isLink && !stkSpamKind && !chatSpamKind) continue
 
