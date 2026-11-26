@@ -1,20 +1,18 @@
 // WhatsApp Bot (Baileys) — Sticker Pack Manager, Media Converter & Group Protection:
-// 1) Anti-Link          : pesan berisi link WhatsApp dihapus + warn
+// 1) Anti-Link          : pesan berisi link WhatsApp dihapus + warn (kecuali link saluran resmi)
 // 2) Anti Status Grup   : status grup dari non-admin -> langsung kick
 // 3) Anti Saluran       : pesan teruskan dari saluran (channel) dihapus + warn
 // 4) Anti Kudeta        : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
 // 5) Anti Mention       : tag massal (banyak orang / @semua) -> hapus + warn
-// 6) Anti Spam Chat     : kirim chat beruntun / teks sama berulang -> langsung hapus (kedua kalinya langsung hapus)
-// 7) Anti Spam Sticker  : kirim stiker beruntun / stiker sama berulang -> langsung hapus (kedua kalinya langsung hapus)
+// 6) Anti Spam Chat     : kirim chat beruntun / teks sama berulang -> langsung hapus
+// 7) Anti Spam Sticker  : kirim stiker beruntun / stiker sama berulang -> langsung hapus
 // 8) Sticker Bersuara   : .sa & .sac (support foto, foto live, video, slideshow/link sosmed)
-// 9) Media Converter    : .to img | video | tomp3 | tovn | gif | live (siapapun bisa pakai!)
+// 9) Media Converter    : .toimg | .tovideo | .tomp3 | .tovn | .togif | .tolive (tanpa spasi!)
 // 10) Brat & Bratvid    : .brat & .bratvid (teks generator stiker & video bergerak)
-// 11) Menu Bot          : .menu (menampilkan daftar command umum yang tersedia - command admin disembunyikan)
-// + /bansticker & /unbansticker (admin): ban orang dari kirim stiker apapun & hapus semua pesan stikernya
+// 11) Menu Bot          : .menu (menampilkan daftar command umum yang tersedia)
+// + /bansticker & /unbansticker (admin): ban orang dari kirim stiker apapun (termasuk stiker audio)
 // + .sapnew <Nama Paket> (admin): buat paket stiker baru
-// + .sap <link1> <link2> ... (admin): unduh banyak link sosmed jadi stiker audio, lalu pilih paket tujuan & otomatis masukkan
-// Admin kebal (kecuali anti kudeta)
-// Jalankan: node index.js (login pairing code ke nomor bot)
+// + .sap <link1> <link2> ... (admin): unduh banyak link sosmed jadi stiker audio & masukkan ke paket
 
 const {
   default: makeWASocket,
@@ -22,58 +20,71 @@ const {
   DisconnectReason,
   Browsers,
   fetchLatestBaileysVersion,
-  downloadMediaMessage,
 } = require('@whiskeysockets/baileys')
 const baileys = require('@whiskeysockets/baileys')
 const newId = () => (baileys.generateMessageIDV2 || baileys.generateMessageID)()
 const pino = require('pino')
 const fs = require('fs')
-const { exec, spawn } = require('child_process')
+const { spawn } = require('child_process')
 
-const DATA_DIR = fs.existsSync('/data') ? '/data' : '.' // Railway Volume di /data
-const PHONE_NUMBER = '18723532445' // +1 (872) 353-2445
+const DATA_DIR = fs.existsSync('/data') ? '/data' : '.'
+const PHONE_NUMBER = '18723532445'
 const DEBUG = false
-const MAX_WARN = 1 // jumlah peringatan sebelum kick (dipakai anti kudeta)
-const MENTION_LIMIT = 5 // tag >= segini orang dalam 1 pesan = anti mention
+const MAX_WARN = 1
+const MENTION_LIMIT = 5
 
-// Pengaturan Anti Spam Chat (kedua kalinya langsung hapus)
-const CHAT_SPAM_MAX = 5 // > 5 chat dalam 8 detik = flood chat
+const CHAT_SPAM_MAX = 5
 const CHAT_SPAM_WINDOW = 8000
-const CHAT_DUP_MAX = 2 // teks sama >= 2x (kedua kalinya) dalam 30 detik = langsung hapus
+const CHAT_DUP_MAX = 2
 const CHAT_DUP_WINDOW = 30000
 
-// Pengaturan Anti Spam Sticker (kedua kalinya langsung hapus)
-const STK_SPAM_MAX = 3 // > 3 stiker dalam 10 detik = flood stiker
+const STK_SPAM_MAX = 3
 const STK_SPAM_WINDOW = 10000
-const STK_DUP_MAX = 2 // stiker sama >= 2x (kedua kalinya) dalam 30 detik = langsung hapus
+const STK_DUP_MAX = 2
 const STK_DUP_WINDOW = 30000
 
-const SPAM_WARN_COOLDOWN = 30000 // jeda antar warn spam (ms) biar bot ga ikut spam (pesan tetap selalu dihapus)
+const SPAM_WARN_COOLDOWN = 30000
 fs.mkdirSync(DATA_DIR, { recursive: true })
 const DB = `${DATA_DIR}/warns.json`
 const warns = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : {}
 const save = () => fs.writeFileSync(DB, JSON.stringify(warns, null, 2))
 
-// anti-link: HANYA link WhatsApp (grup, saluran, wa.me, dll). Link lain (TikTok, YouTube, dll) dibiarkan.
+// Link saluran resmi yang diizinkan untuk member
+const ALLOWED_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEGaLG77qVQFjZ2yx1T'
 const LINK_REGEX = /(chat\.whatsapp\.com|api\.whatsapp\.com|wa\.me|wa\.link|whatsapp\.com\/(channel|invite))\/?\S*/i
+
+function hasBlockedLink(text) {
+  if (!text) return false
+  // Hapus link resmi dari pengecekan agar member boleh mengirimnya
+  const cleanedText = String(text).replace(/https?:\/\/(?:www\.)?whatsapp\.com\/channel\/0029VbEGaLG77qVQFjZ2yx1T\/?\S*/gi, '')
+  return LINK_REGEX.test(cleanedText)
+}
 
 // ---------- helper ----------
 function unwrap(msg) {
   let x = msg
-  for (let i = 0; i < 5 && x; i++) {
+  for (let i = 0; i < 6 && x; i++) {
     const inner =
       x.ephemeralMessage?.message ||
       x.viewOnceMessage?.message ||
       x.viewOnceMessageV2?.message ||
       x.documentWithCaptionMessage?.message ||
-      x.editedMessage?.message
+      x.editedMessage?.message ||
+      x.audioStickerMessage?.message
     if (!inner) break
     x = inner
   }
   return x
 }
 
-// deteksi pesan status grup
+// Cek apakah pesan adalah stiker (termasuk stiker bersuara / audioStickerMessage)
+function isAnyStickerMessage(msg) {
+  if (!msg) return false
+  if (msg.audioStickerMessage || msg.stickerMessage) return true
+  const inner = unwrap(msg)
+  return !!(inner && (inner.stickerMessage || inner.audioStickerMessage))
+}
+
 function isGroupStatus(message) {
   const layers = [message, unwrap(message)].filter(Boolean)
   if (layers.some((l) => Object.keys(l).some((k) => /^groupStatusMessage/i.test(k)))) return true
@@ -98,7 +109,6 @@ function isGroupStatus(message) {
   return walk(message)
 }
 
-// deteksi pesan yang diteruskan dari saluran (channel/newsletter)
 function isFromChannel(message) {
   const walk = (o, d = 0) => {
     if (!o || typeof o !== 'object' || d > 10) return false
@@ -112,13 +122,12 @@ function isFromChannel(message) {
   return walk(message)
 }
 
-// hitung jumlah orang yang ditag dalam 1 pesan
 function countMentions(message) {
   let max = 0
   const walk = (o, d = 0) => {
     if (!o || typeof o !== 'object' || d > 10) return
     if (Array.isArray(o.mentionedJid)) max = Math.max(max, new Set(o.mentionedJid).size)
-    if (o.nonJidMentions > 0) max = Math.max(max, MENTION_LIMIT) // @semua / tag massal
+    if (o.nonJidMentions > 0) max = Math.max(max, MENTION_LIMIT)
     for (const [k, v] of Object.entries(o)) {
       if (k === 'quotedMessage') continue
       walk(v, d + 1)
@@ -139,7 +148,6 @@ setInterval(() => {
   for (const [k, arr] of stickerSpamLog) if (!arr.length || now - arr[arr.length - 1].t > STK_DUP_WINDOW) stickerSpamLog.delete(k)
 }, 60000).unref()
 
-// Ambil hash unik stiker (mendukung Buffer, Uint8Array, atau base64 string)
 function getStickerSig(stkMsg) {
   if (!stkMsg) return null
   const raw = stkMsg.fileSha256 || stkMsg.fileEncSha256
@@ -157,10 +165,9 @@ const CHAT_TYPES = [
   'audioMessage', 'documentMessage', 'contactMessage', 'locationMessage', 'pollCreationMessage',
 ]
 
-// 1) Anti Spam Chat (kedua kalinya pesan sama / chat beruntun langsung hapus)
 function trackChatSpam(groupId, sender, message, text) {
+  if (isAnyStickerMessage(message)) return false
   const inner = unwrap(message) || message
-  if (inner.stickerMessage) return false
   if (!CHAT_TYPES.some((t) => inner[t])) return false
 
   const now = Date.now()
@@ -176,10 +183,10 @@ function trackChatSpam(groupId, sender, message, text) {
   return false
 }
 
-// 2) Anti Spam Sticker (kedua kalinya stiker sama / stiker beruntun langsung hapus)
 function trackStickerSpam(groupId, sender, message) {
+  if (!isAnyStickerMessage(message)) return false
   const inner = unwrap(message) || message
-  const stk = inner.stickerMessage
+  const stk = inner.stickerMessage || message.audioStickerMessage?.message?.stickerMessage
   if (!stk) return false
 
   const now = Date.now()
@@ -439,7 +446,6 @@ function sndProbe(file) {
   })
 }
 
-// ── SISTEM ANTREAN (QUEUE) MASING-MASING PER GRUP ──
 const sndGroupQueues = new Map()
 function sndEnqueueGroup(groupId, fn) {
   if (!sndGroupQueues.has(groupId)) {
@@ -509,7 +515,6 @@ function sndMaxVolume(file) {
   })
 }
 
-// Generate stiker bersuara dari media (dengan EXIF custom/default)
 async function sndFromMedia(media, customTitle = DEFAULT_PACK_NAME) {
   return sndWithTmp(async (dir) => {
     const inp = sndPath.join(dir, 'in.bin')
@@ -607,7 +612,14 @@ function sndDescribe(message) {
   const size = (o) => Number(o?.fileLength?.low ?? o?.fileLength ?? 0)
   if (x.imageMessage) return { type: 'image', size: size(x.imageMessage) }
   if (x.videoMessage) return { type: 'video', size: size(x.videoMessage) }
-  if (x.stickerMessage) return { type: 'sticker', animated: !!x.stickerMessage.isAnimated, size: size(x.stickerMessage) }
+  if (x.stickerMessage) {
+    return {
+      type: 'sticker',
+      animated: !!x.stickerMessage.isAnimated,
+      size: size(x.stickerMessage),
+      embeddedAudio: x.stickerMessage.audioMessage || null, // deteksi audio di dalam stiker bersuara
+    }
+  }
   if (x.audioMessage) return { type: 'audio', size: size(x.audioMessage) }
   if (x.documentMessage) {
     const mt = x.documentMessage.mimetype || ''
@@ -621,12 +633,20 @@ function sndDescribe(message) {
 
 function sndTarget(m) {
   const own = sndDescribe(m.message)
-  if (own) return { ...own, dl: m }
+  if (own) return { ...own, dl: m, unwrappedMessage: unwrap(m.message) || m.message }
   const ci = sndContext(m.message)
   const q = ci?.quotedMessage
   const d = q && sndDescribe(q)
   if (!d) return null
-  return { ...d, dl: { key: { remoteJid: m.key.remoteJid, id: ci.stanzaId, participant: ci.participant, fromMe: false }, message: q } }
+  const unwrappedQ = unwrap(q) || q
+  return {
+    ...d,
+    unwrappedMessage: unwrappedQ,
+    dl: {
+      key: { remoteJid: m.key.remoteJid, id: ci.stanzaId, participant: ci.participant, fromMe: false },
+      message: unwrappedQ,
+    },
+  }
 }
 
 function sndQuotedText(m) {
@@ -857,8 +877,7 @@ const saveBannedUsers = () => fs.writeFileSync(BAN_USERS_FILE, JSON.stringify(ba
 
 const userStickerHistory = new Map()
 function recordUserStickerMsg(groupId, senderIds, m) {
-  const inner = unwrap(m.message) || m.message || {}
-  if (!inner.stickerMessage) return
+  if (!isAnyStickerMessage(m.message)) return
   for (const id of senderIds.filter(Boolean).map(sndNorm)) {
     const k = `${groupId}:${id}`
     const list = userStickerHistory.get(k) || []
@@ -868,10 +887,17 @@ function recordUserStickerMsg(groupId, senderIds, m) {
   }
 }
 
-function isUserStickerBanned(groupId, ids) {
+function isUserStickerBanned(groupId, ids, meta = null) {
   const list = bannedStickerUsers[groupId] || []
-  const normIds = ids.filter(Boolean).map(sndNorm)
-  return normIds.some((id) => list.includes(id))
+  if (!list.length) return false
+  const out = new Set(ids.filter(Boolean).map(sndNorm))
+  if (meta && Array.isArray(meta.participants)) {
+    for (const p of meta.participants) {
+      const pids = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(sndNorm)
+      if (pids.some((x) => out.has(x))) pids.forEach((x) => out.add(x))
+    }
+  }
+  return [...out].some((id) => list.includes(id))
 }
 
 async function handleBanSticker(sock, m, groupId, text) {
@@ -1163,13 +1189,13 @@ const MENU_TEXT =
   '🔊 *STIKER BERSUARA*\n' +
   '• *.sa* — Ubah video, foto live, foto/slideshow, atau link sosmed menjadi stiker audio (10 detik).\n' +
   '• *.sac* — Gabungkan media apa saja (foto, foto live, GIF, video, stiker) + audio/VN/lagu menjadi stiker audio.\n\n' +
-  '🔄 *KONVERSI MEDIA (.to)*\n' +
-  '• *.to img* — Ubah stiker atau video menjadi gambar (JPG/PNG).\n' +
-  '• *.to video* — Ubah stiker bergerak (animasi) atau GIF menjadi video MP4.\n' +
+  '🔄 *KONVERSI MEDIA (TANPA SPASI)*\n' +
+  '• *.toimg* — Ubah stiker atau video menjadi gambar (JPG/PNG).\n' +
+  '• *.tovideo* — Ubah stiker bergerak (animasi) atau GIF menjadi video MP4.\n' +
   '• *.tomp3* — Ekstrak suara dari video, stiker bersuara, atau link menjadi file audio MP3.\n' +
-  '• *.tovn* — Ubah audio/video/link menjadi Voice Note (VN/PTT).\n' +
-  '• *.to gif* — Ubah stiker bergerak atau video menjadi GIF tanpa suara.\n' +
-  '• *.to live* — Ubah foto + audio atau video pendek menjadi Live Photo (MP4 bergerak).\n\n' +
+  '• *.tovn* — Ubah audio/video/stiker bersuara/link menjadi Voice Note (VN/PTT).\n' +
+  '• *.togif* — Ubah stiker bergerak atau video menjadi GIF tanpa suara.\n' +
+  '• *.tolive* — Ubah foto/stiker/video pendek menjadi Live Photo (MP4 bergerak).\n\n' +
   '✍️ *BRAT & BRATVID*\n' +
   '• *.brat <teks>* — Buat stiker teks ala brat.\n' +
   '• *.bratvid <teks>* — Buat video teks bergerak ala bratvid.\n\n' +
@@ -1231,40 +1257,28 @@ async function handleBratCommands(sock, m, groupId, text) {
   return true
 }
 
-// ═══════════════ COMMAND .to <img|video|gif|live> & .tomp3 & .tovn ═══════════════
-const TO_CMD_RE = /^[./]to(?=\s|$)/i
+// ═══════════════ COMMAND .to<mode> TANPA SPASI (.toimg, .tovideo, .togif, .tolive, .tomp3, .tovn) ═══════════════
 const TO_HELP =
-  '*Cara pakai konversi media* 🔄\n' +
-  '• *.tomp3* — Video/stiker/link → Audio MP3\n' +
-  '• *.tovn* — Audio/video/link → Voice Note (VN)\n' +
-  '• *.to img* — Stiker/video → Gambar\n' +
-  '• *.to video* — Stiker animasi/GIF → Video MP4\n' +
-  '• *.to gif* — Stiker/video → GIF\n' +
-  '• *.to live* — Video/foto → Live Photo'
+  '*Cara pakai konversi media (tanpa spasi)* 🔄\n' +
+  '• *.tomp3* — Video/stiker audio/link → Audio MP3\n' +
+  '• *.tovn* — Audio/video/stiker audio/link → Voice Note (VN)\n' +
+  '• *.toimg* — Stiker/video → Gambar\n' +
+  '• *.tovideo* — Stiker animasi/GIF → Video MP4\n' +
+  '• *.togif* — Stiker/video → GIF\n' +
+  '• *.tolive* — Video/stiker audio/foto → Live Photo'
 
 async function handleToCommand(sock, m, groupId, text) {
-  const isTomp3 = /^[./]tomp3(?=\s|$)/i.test(text)
-  const isTovn = /^[./]tovn(?=\s|$)/i.test(text)
-  const mt = TO_CMD_RE.exec(text)
+  // Wajib rapat tanpa spasi setelah .to (contoh: .tolive, .toimg, .tovideo, .togif, .tomp3, .tovn)
+  const mt = /^[./]to([a-z0-9]+)(?=\s|$)/i.exec(text)
+  if (!mt) return false
+  if (hasBlockedLink(text)) return false
 
-  if (!isTomp3 && !isTovn && !mt) return false
-  if (LINK_REGEX.test(text)) return false
-
-  let mode = 'audio'
-  if (isTomp3) mode = 'mp3'
-  else if (isTovn) mode = 'vn'
-  else {
-    const rest = text.slice(mt[0].length).trim()
-    const parts = rest.split(/\s+/)
-    mode = (parts[0] || '').toLowerCase()
-  }
-
-  const validModes = ['img', 'image', 'foto', 'video', 'vid', 'mp4', 'audio', 'mp3', 'vn', 'gif', 'live', 'sticker', 's']
+  const mode = mt[1].toLowerCase()
+  const validModes = ['img', 'image', 'foto', 'video', 'vid', 'mp4', 'audio', 'mp3', 'vn', 'gif', 'live']
   const reply = (t) => sock.sendMessage(groupId, { text: t }, { quoted: m })
 
   if (!validModes.includes(mode)) {
-    await reply(TO_HELP)
-    return true
+    return false
   }
 
   const download = (dl) =>
@@ -1274,7 +1288,7 @@ async function handleToCommand(sock, m, groupId, text) {
   const link = argLink || (!target ? sndFindUrls(sndQuotedText(m))[0] : null)
 
   if (!target && !link) {
-    await reply(`❌ Reply/kirim media atau sertakan link untuk diubah dengan .to${mode === 'mp3' ? 'mp3' : mode}`)
+    await reply(`❌ Reply/kirim media atau sertakan link untuk diubah dengan *.to${mode}*`)
     return true
   }
 
@@ -1287,7 +1301,22 @@ async function handleToCommand(sock, m, groupId, text) {
     try {
       let mediaData
       if (target) {
-        mediaData = { buf: await download(target.dl), type: target.type, animated: target.animated }
+        let embeddedAudioBuf = null
+        // Jika target adalah stiker bersuara (audioStickerMessage), ekstrak audioMessage-nya sekalian
+        if (target.type === 'sticker' && target.embeddedAudio) {
+          try {
+            embeddedAudioBuf = await download({
+              key: target.dl.key,
+              message: { audioMessage: target.embeddedAudio },
+            })
+          } catch {}
+        }
+        mediaData = {
+          buf: await download(target.dl),
+          type: target.type,
+          animated: target.animated,
+          audioBuf: embeddedAudioBuf,
+        }
       } else {
         mediaData = await sndDownloadLink(link)
       }
@@ -1296,20 +1325,10 @@ async function handleToCommand(sock, m, groupId, text) {
         const inp = sndPath.join(dir, 'in.bin')
         fs.writeFileSync(inp, mediaData.buf)
 
-        // 0. .to sticker / .to s (Dukungan konversi ke stiker juga dari .to)
-        if (['sticker', 's'].includes(mode)) {
-          await sndStaticWebp(inp, sndPath.join(dir, 'out.webp'))
-          const webpBuf = await injectWebpExif(fs.readFileSync(sndPath.join(dir, 'out.webp')), DEFAULT_PACK_NAME, DEFAULT_PACK_AUTHOR)
-          await sock.sendMessage(groupId, { sticker: webpBuf }, { quoted: m })
-          return
-        }
-
-        // 1. .to img
+        // 1. .toimg
         if (['img', 'image', 'foto'].includes(mode)) {
           const outImg = sndPath.join(dir, 'out.png')
-          if (mediaData.type === 'sticker' || mediaData.type === 'image') {
-            await sndRun(['-y', '-i', inp, '-frames:v', '1', outImg])
-          } else if (mediaData.type === 'video') {
+          if (mediaData.type === 'sticker' || mediaData.type === 'image' || mediaData.type === 'video') {
             await sndRun(['-y', '-i', inp, '-frames:v', '1', outImg])
           } else {
             throw new Error('Media ini tidak bisa diubah menjadi gambar.')
@@ -1318,36 +1337,46 @@ async function handleToCommand(sock, m, groupId, text) {
           return
         }
 
-        // 2. .to video
+        // 2. .tovideo
         if (['video', 'vid', 'mp4'].includes(mode)) {
           const outVid = sndPath.join(dir, 'out.mp4')
           if (mediaData.type === 'sticker') {
-            await sndRun([
-              '-y',
-              ...(mediaData.animated ? [] : ['-loop', '1', '-t', '3']),
-              '-i', inp,
-              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
-              outVid,
-            ])
+            if (mediaData.audioBuf) {
+              const audIn = sndPath.join(dir, 'stk_aud.bin')
+              fs.writeFileSync(audIn, mediaData.audioBuf)
+              await sndRun([
+                '-y',
+                ...(mediaData.animated ? [] : ['-loop', '1', '-t', '3']),
+                '-i', inp,
+                '-i', audIn,
+                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                '-c:v', 'libx264', '-c:a', 'aac', '-shortest',
+                '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                outVid,
+              ])
+            } else {
+              await sndRun([
+                '-y',
+                ...(mediaData.animated ? [] : ['-loop', '1', '-t', '3']),
+                '-i', inp,
+                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                outVid,
+              ])
+            }
           } else if (mediaData.type === 'video') {
             await sndRun([
               '-y', '-i', inp,
               '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
               '-c:v', 'libx264', '-c:a', 'aac',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outVid,
             ])
           } else if (mediaData.type === 'image') {
             await sndRun([
               '-y', '-loop', '1', '-t', '3', '-i', inp,
               '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outVid,
             ])
           } else {
@@ -1357,7 +1386,7 @@ async function handleToCommand(sock, m, groupId, text) {
           return
         }
 
-        // 3. .tomp3 / .tovn / .to audio
+        // 3. .tomp3 / .tovn / .toaudio
         if (['audio', 'mp3', 'vn'].includes(mode)) {
           const outAud = sndPath.join(dir, 'out.mp3')
           if (mediaData.audioBuf) {
@@ -1382,7 +1411,7 @@ async function handleToCommand(sock, m, groupId, text) {
           return
         }
 
-        // 4. .to gif
+        // 4. .togif
         if (mode === 'gif') {
           const outGif = sndPath.join(dir, 'out.mp4')
           if (mediaData.type === 'sticker' || mediaData.type === 'video') {
@@ -1392,9 +1421,7 @@ async function handleToCommand(sock, m, groupId, text) {
               '-i', inp,
               '-an',
               '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outGif,
             ])
           } else if (mediaData.type === 'image') {
@@ -1402,9 +1429,7 @@ async function handleToCommand(sock, m, groupId, text) {
               '-y', '-loop', '1', '-t', '2', '-i', inp,
               '-an',
               '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outGif,
             ])
           } else {
@@ -1418,16 +1443,40 @@ async function handleToCommand(sock, m, groupId, text) {
           return
         }
 
-        // 5. .to live (diperbaiki agar aman dari error stream kosong pada gambar statis)
+        // 5. .tolive (Mendukung video, gambar, stiker biasa, maupun stiker audio)
         if (mode === 'live') {
           const outLive = sndPath.join(dir, 'live.mp4')
-          if (mediaData.type === 'video' || (mediaData.type === 'sticker' && mediaData.animated)) {
+          if (mediaData.type === 'video') {
+            const probe = await sndProbe(inp)
             await sndRun([
               '-y', '-t', '3', '-i', inp,
               '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
-              '-c:v', 'libx264', '-c:a', 'aac',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-c:v', 'libx264',
+              ...(probe.audio ? ['-c:a', 'aac'] : ['-an']),
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+              outLive,
+            ])
+          } else if (mediaData.audioBuf) {
+            // Stiker bersuara / foto bersuara -> gabungkan visual + audio jadi Live Photo MP4
+            const audIn = sndPath.join(dir, 'live_aud.bin')
+            fs.writeFileSync(audIn, mediaData.audioBuf)
+            await sndRun([
+              '-y',
+              ...(mediaData.type === 'sticker' && mediaData.animated ? [] : ['-loop', '1', '-t', '3']),
+              '-i', inp,
+              '-i', audIn,
+              '-t', '3',
+              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+              '-c:v', 'libx264', '-c:a', 'aac', '-shortest',
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+              outLive,
+            ])
+          } else if (mediaData.type === 'sticker' && mediaData.animated) {
+            await sndRun([
+              '-y', '-t', '3', '-i', inp,
+              '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+              '-c:v', 'libx264', '-an',
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outLive,
             ])
           } else {
@@ -1435,8 +1484,7 @@ async function handleToCommand(sock, m, groupId, text) {
               '-y', '-loop', '1', '-t', '3', '-i', inp,
               '-vf', 'zoompan=z=\'min(zoom+0.0015,1.08)\':d=75:s=720x720,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
               '-c:v', 'libx264', '-an',
-              '-pix_fmt', 'yuv420p',
-              '-movflags', '+faststart',
+              '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
               outLive,
             ])
           }
@@ -1448,7 +1496,7 @@ async function handleToCommand(sock, m, groupId, text) {
         }
       })
     } catch (e) {
-      console.error(`.to ${mode} gagal |`, e?.message || e)
+      console.error(`.to${mode} gagal |`, e?.message || e)
       await reply(`❌ Gagal mengubah ke *${mode}*.\n` + sndFriendly(e))
     }
   })
@@ -1477,7 +1525,7 @@ async function handleSoundSticker(sock, m, groupId, text) {
   if (!mt) return false
   const cmd = mt[1].toLowerCase()
   if (!(await sndGroups(sock)).has(groupId)) return false
-  if (LINK_REGEX.test(text)) return false
+  if (hasBlockedLink(text)) return false
 
   const sender = m.key.participant || m.participant
   const userKey = sndNorm(sender)
@@ -1623,7 +1671,7 @@ async function start() {
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
     if (connection === 'open') {
-      console.log('Bot aktif ✅ (anti-link + anti status grup + anti saluran + anti kudeta + antispam + sticker pack + menu bersih + to + tomp3 + tovn + brat)')
+      console.log('Bot aktif ✅ (anti-link whitelist + anti status grup + anti saluran + anti kudeta + antispam + bansticker fix + to tanpa spasi + sticker audio converter)')
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
@@ -1664,7 +1712,7 @@ async function start() {
       } catch {}
       for (const id of innerKeyIds(m.message)) if (id !== m.key.id) await tryDelete(id)
     } else {
-      await sock.sendMessage(groupId, { delete: m.key })
+      await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
     }
 
     const tag = '@' + sender.split('@')[0]
@@ -1700,61 +1748,58 @@ async function start() {
           innerMsg.documentMessage?.caption ||
           ''
 
-        // STRICT COMMAND PARSING: Command wajib rapat tanpa spasi setelah titik (contoh: .tovn, .tomp3, .tolive)
         const text = rawText.trim()
-
         const sender = m.key.participant || m.participant
         const senderAllIds = [sender, m.key.participantAlt, m.key.participantPn]
 
         recordUserStickerMsg(groupId, senderAllIds, m)
 
-        if (await handleMenuCommand(sock, m, groupId, text)) continue
-        if (await handleBanSticker(sock, m, groupId, text)) continue
-        if (await handleSapCommands(sock, m, groupId, text)) continue
-        if (await handleBratCommands(sock, m, groupId, text)) continue
-        if (await handleToCommand(sock, m, groupId, text)) continue
+        let meta = null
+        try {
+          meta = await sock.groupMetadata(groupId)
+        } catch {}
 
-        const isStickerMsg = !!innerMsg.stickerMessage
-        const isUserBannedStk = isStickerMsg && isUserStickerBanned(groupId, senderAllIds)
-
-        if (!isUserBannedStk) {
-          if (await handleSoundSticker(sock, m, groupId, text)) continue
-        }
-
-        const isStatus = isGroupStatus(msg)
-        const isChannel = !isStatus && !isUserBannedStk && isFromChannel(msg)
-        const isMention = !isStatus && !isUserBannedStk && !isChannel && countMentions(msg) >= MENTION_LIMIT
-        const isLink = !isStatus && !isUserBannedStk && !isChannel && !isMention && LINK_REGEX.test(rawText)
-        const stkSpamKind = !isStatus && !isUserBannedStk && trackStickerSpam(groupId, sender, msg)
-        const chatSpamKind = !isStatus && !isUserBannedStk && !stkSpamKind && trackChatSpam(groupId, sender, msg, rawText)
-
-        if (!isStatus && !isUserBannedStk && !isChannel && !isMention && !isLink && !stkSpamKind && !chatSpamKind) continue
-
-        const type = isStatus
-          ? 'status'
-          : isUserBannedStk
-            ? 'bansticker'
-            : isChannel
-              ? 'saluran'
-              : isMention
-                ? 'mention'
-                : isLink
-                  ? 'link'
-                  : stkSpamKind
-                    ? 'spam_sticker'
-                    : 'spam_chat'
-
-        const meta = await sock.groupMetadata(groupId)
         const norm = (j = '') => j.split(':')[0].split('@')[0]
-        const admins = meta.participants.filter((p) => p.admin)
+        const admins = meta ? meta.participants.filter((p) => p.admin) : []
         const isAdmin = (ids) =>
           admins.some((p) => {
             const adminIds = [p.id, p.phoneNumber, p.lid].filter(Boolean).map(norm)
             return ids.filter(Boolean).map(norm).some((x) => adminIds.includes(x))
           })
 
-        const botIsAdmin = isAdmin([sock.user.id, sock.user.lid])
-        const senderIsAdmin = isAdmin(senderAllIds)
+        const botIsAdmin = meta ? isAdmin([sock.user.id, sock.user.lid]) : false
+        const senderIsAdmin = meta ? isAdmin(senderAllIds) : false
+
+        // Cek apakah user di-ban kirim stiker (termasuk stiker bersuara / audioStickerMessage)
+        const isStickerMsg = isAnyStickerMessage(msg)
+        const isUserBannedStk = !senderIsAdmin && isStickerMsg && isUserStickerBanned(groupId, senderAllIds, meta)
+
+        // Jika di-ban stiker, langsung hapus stiker dan blokir dari command apapun
+        if (isUserBannedStk) {
+          if (botIsAdmin) {
+            await punish({
+              groupId, m, sender, type: 'bansticker',
+              warnText: (tag) => `🚫 ${tag}, kamu dilarang mengirim stiker apapun di grup ini!`,
+            })
+          }
+          continue
+        }
+
+        if (await handleMenuCommand(sock, m, groupId, text)) continue
+        if (await handleBanSticker(sock, m, groupId, text)) continue
+        if (await handleSapCommands(sock, m, groupId, text)) continue
+        if (await handleBratCommands(sock, m, groupId, text)) continue
+        if (await handleToCommand(sock, m, groupId, text)) continue
+        if (await handleSoundSticker(sock, m, groupId, text)) continue
+
+        const isStatus = isGroupStatus(msg)
+        const isChannel = !isStatus && isFromChannel(msg)
+        const isMention = !isStatus && !isChannel && countMentions(msg) >= MENTION_LIMIT
+        const isLink = !isStatus && !isChannel && !isMention && hasBlockedLink(rawText)
+        const stkSpamKind = !isStatus && trackStickerSpam(groupId, sender, msg)
+        const chatSpamKind = !isStatus && !stkSpamKind && trackChatSpam(groupId, sender, msg, rawText)
+
+        if (!isStatus && !isChannel && !isMention && !isLink && !stkSpamKind && !chatSpamKind) continue
 
         if (!botIsAdmin || senderIsAdmin) continue
 
@@ -1762,11 +1807,6 @@ async function start() {
           await punish({
             groupId, m, sender, type: 'status',
             kickText: (tag) => `🚫 ${tag} dikeluarkan karena bikin status grup (dilarang di grup ini).`,
-          })
-        } else if (isUserBannedStk) {
-          await punish({
-            groupId, m, sender, type: 'bansticker',
-            warnText: (tag) => `🚫 ${tag}, kamu dilarang mengirim stiker apapun di grup ini!`,
           })
         } else if (isChannel) {
           await punish({
@@ -1870,8 +1910,8 @@ async function start() {
         try {
           await sock.groupParticipantsUpdate(groupId, [author], 'demote')
         } catch (e) {
-            authorDemoted = false
-            console.error('demote pelaku gagal |', e?.message || e)
+          authorDemoted = false
+          console.error('demote pelaku gagal |', e?.message || e)
         }
         await sock.sendMessage(groupId, {
           text:
