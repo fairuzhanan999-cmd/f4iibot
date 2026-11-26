@@ -5,7 +5,7 @@
 // 4) Anti Kudeta      : admin korban dinaikin lagi, pelaku warn 1x lalu diturunin dari admin
 // 5) Anti Mention     : tag massal (banyak orang / @semua) -> hapus + warn
 // 6) Anti Spam        : kirim pesan beruntun / pesan sama berulang -> hapus + warn
-// 7) Sticker Bersuara : /as & /asl (khusus 1 grup, bisa dipakai siapa saja)
+// 7) Sticker Bersuara : .sa & .sac (khusus 2 grup, bisa dipakai siapa saja) — ada mode maintenance
 // Anti-Link, Anti Saluran, Anti Mention, Anti Spam: hapus pesan + warn (tanpa kick)
 // Anti Kudeta: warn 1x, berikutnya diturunin dari admin
 // Admin kebal (kecuali anti kudeta)
@@ -178,20 +178,24 @@ function innerKeyIds(message) {
   return [...ids]
 }
 
-// ═══════════════ STICKER BERSUARA (/as & /asl) — khusus 1 grup ═══════════════
-// /asl : reply VIDEO -> sticker animasi + suara dari video itu
-// /as  : reply foto/gif/video/sticker lalu reply audionya (urutan bebas) -> sticker bersuara
+// ═══════════════ STICKER BERSUARA (.sa & .sac) — khusus 2 grup ═══════════════
+// .sa  : reply VIDEO atau kirim LINK video -> sticker animasi + suara dari video itu
+// .sac : media + audio (reply atau link, urutan bebas) -> sticker bersuara
 // Format "audio sticker" WhatsApp: audioStickerMessage(134) -> stickerMessage -> audioMessage(26).
 // Baileys belum punya field ini, jadi encoder protobuf-nya di-patch saat runtime (patchSoundStickerProto).
 // Sticker bersuara cuma tampil (ikon speaker) di WhatsApp versi terbaru.
 const SND_GROUP_CODES = ['HZZlLANAYLQ2F3JH4tPW47', 'Fe7n7b1OH0YFC2WDyF9npt'] // kode dari link undangan grup target (2 grup)
-const SND_ASL_SECONDS = 10 // durasi maksimal /asl (video + suaranya)
+const SND_ASL_SECONDS = 10 // durasi maksimal .sa (video + suaranya)
 const SND_VIDEO_SECONDS = 10 // durasi visual maksimal /as kalau medianya video
 const SND_AUDIO_SECONDS = 10 // durasi audio maksimal
 const SND_MAX_INPUT_MB = 20
 const SND_MAX_WEBP_KB = 400 // batas ukuran sticker animasi
 const SND_PENDING_TTL = 3 * 60 * 1000 // jarak maksimal antar 2 langkah /as
 const SND_COOLDOWN = 8000
+// ── MODE MAINTENANCE ── true = .sa & .sac sementara dimatikan dan bot membalas teks di bawah
+const SND_MAINTENANCE = true
+const SND_MAINTENANCE_TEXT =
+  '🛠️ *Bot lagi maintenance dulu*\n\nFitur sticker bersuara (.sa & .sac) sementara dimatikan.\nMohon tunggu ya, nanti diinfo kalau sudah aktif lagi 🙏'
 
 const sndOs = require('os')
 const sndPath = require('path')
@@ -334,7 +338,7 @@ function sndMaxVolume(file) {
   })
 }
 
-// /asl : video -> { webp, ogg (null kalau video tanpa suara), seconds }
+// .sa : video -> { webp, ogg (null kalau video tanpa suara), seconds }
 function sndFromVideo(videoBuf) {
   return sndEnqueue(() =>
     sndWithTmp(async (dir) => {
@@ -348,7 +352,7 @@ function sndFromVideo(videoBuf) {
       await sndOpus(inp, ogg, SND_ASL_SECONDS, true)
       const seconds = (await sndProbe(ogg)).seconds
       const vol = await sndMaxVolume(ogg)
-      console.log(`/asl | webp ${Math.round(fs.statSync(webp).size / 1024)}KB | ogg ${Math.round(fs.statSync(ogg).size / 1024)}KB ${seconds.toFixed(1)}s | volume puncak ${vol} dB`)
+      console.log(`.sa | webp ${Math.round(fs.statSync(webp).size / 1024)}KB | ogg ${Math.round(fs.statSync(ogg).size / 1024)}KB ${seconds.toFixed(1)}s | volume puncak ${vol} dB`)
       // audio kosong / hening total -> jangan dibikin sticker bersuara
       if (seconds < 0.3 || (vol !== null && vol < -50)) return { webp: fs.readFileSync(webp), ogg: null, seconds: 0, animated: true, reason: 'silent' }
       return { webp: fs.readFileSync(webp), ogg: fs.readFileSync(ogg), seconds: Math.min(SND_ASL_SECONDS, Math.max(1, Math.round(seconds))), animated: true }
@@ -365,6 +369,7 @@ function sndMerge(media, audioBuf) {
       const ogg = sndPath.join(dir, 'o.ogg')
       fs.writeFileSync(med, media.buf)
       fs.writeFileSync(aud, audioBuf)
+      if (!(await sndProbe(aud)).audio) throw new Error('sumber suara tidak punya audio')
       let animated = false
       let webpBuf
       if (media.type === 'sticker') {
@@ -379,7 +384,7 @@ function sndMerge(media, audioBuf) {
         webpBuf = fs.readFileSync(webp)
       }
       await sndOpus(aud, ogg, SND_AUDIO_SECONDS)
-      console.log(`/as | webp ${Math.round(webpBuf.length / 1024)}KB | ogg ${Math.round(fs.statSync(ogg).size / 1024)}KB | volume puncak ${await sndMaxVolume(ogg)} dB`)
+      console.log(`.sac | webp ${Math.round(webpBuf.length / 1024)}KB | ogg ${Math.round(fs.statSync(ogg).size / 1024)}KB | volume puncak ${await sndMaxVolume(ogg)} dB`)
       return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: Math.min(SND_AUDIO_SECONDS, Math.max(1, Math.round((await sndProbe(ogg)).seconds))), animated }
     })
   )
@@ -452,7 +457,7 @@ async function sndGroups(sock) {
   return new Set(sndTargetGroups.values())
 }
 
-// ── /asl <link>: unduh video dari sosmed lewat yt-dlp ──
+// ── .sa <link>: unduh video dari sosmed lewat yt-dlp ──
 const sndDns = require('dns').promises
 function sndPrivateIp(ip) {
   const l = ip.toLowerCase()
@@ -523,16 +528,36 @@ async function sndDownloadLink(url) {
   )
 }
 
-// return true kalau pesan ini command /as /asl di grup target (sudah ditangani)
+// gabungkan 2 bagian (media + suara) sesuai jenisnya; x = yang datang lebih dulu
+function sndAssign(x, y) {
+  switch (x.kind + '+' + y.kind) {
+    case 'media+audio': case 'link+audio': case 'media+link': case 'link+link': return { media: x, audio: y }
+    case 'audio+media': case 'audio+link': case 'link+media': return { media: y, audio: x }
+    default: return null // jenis sama (media+media / audio+audio) -> bukan pasangan
+  }
+}
+const sndMaintAt = new Map()
+
+// return true kalau pesan ini command .sa / .sac di grup target (sudah ditangani)
 async function handleSoundSticker(sock, m, groupId, text) {
-  if (!text.startsWith('/')) return false
+  if (!text.startsWith('.')) return false
   const cmd = text.slice(1).split(/\s+/)[0].toLowerCase()
-  if (cmd !== 'as' && cmd !== 'asl') return false
+  if (cmd !== 'sa' && cmd !== 'sac') return false
   if (!(await sndGroups(sock)).has(groupId)) return false // hanya 2 grup target
 
   const sender = m.key.participant || m.participant
   const key = sndNorm(sender)
   const reply = (t) => sock.sendMessage(groupId, { text: t }, { quoted: m })
+
+  // mode maintenance: balas teks (maks 1x per 30 detik per grup)
+  if (SND_MAINTENANCE) {
+    if (Date.now() - (sndMaintAt.get(groupId) || 0) > 30000) {
+      sndMaintAt.set(groupId, Date.now())
+      await reply(SND_MAINTENANCE_TEXT)
+    }
+    return true
+  }
+
   const download = (dl) => baileys.downloadMediaMessage(dl, 'buffer', {}, { logger: sndLogger, reuploadRequest: sock.updateMediaMessage })
   const target = sndTarget(m)
   if (target && target.size > SND_MAX_INPUT_MB * 1024 * 1024) {
@@ -540,57 +565,86 @@ async function handleSoundSticker(sock, m, groupId, text) {
     return true
   }
   const busy = () => Date.now() - (sndLast.get(key) || 0) < SND_COOLDOWN
+  const argLink = sndFindUrl(text.slice(1 + cmd.length))
+  const link = argLink || (!target ? sndFindUrl(sndQuotedText(m)) : null)
+  const tidy = () => (argLink ? sock.sendMessage(groupId, { delete: m.key }).catch(() => {}) : null) // hapus pesan berisi link biar rapi (kalau bot admin)
 
-  // /asl : video (reply) atau link sosmed -> sticker bersuara
-  if (cmd === 'asl') {
-    const link = sndFindUrl(text.slice(4)) || (!target ? sndFindUrl(sndQuotedText(m)) : null)
+  // ── .sa : video (reply) atau link -> sticker bersuara ──
+  if (cmd === 'sa') {
     if (!link && (!target || target.type !== 'video')) {
-      await reply('*Cara pakai /asl*\n• Reply sebuah *video* dengan /asl\n• atau kirim link video: /asl <link TikTok / IG / YouTube / dll>')
+      await reply('*Cara pakai .sa*\n• Reply sebuah *video* dengan .sa\n• atau kirim link video: .sa <link TikTok / IG / YouTube / dll>')
       return true
     }
     if (busy()) { await reply('⏳ Tunggu sebentar ya.'); return true }
     sndLast.set(key, Date.now())
-    await reply(link ? '⏳ Mengunduh & memproses video...' : '⏳ Lagi diproses...')
+    await reply(link && !(target && target.type === 'video') ? '⏳ Mengunduh & memproses video...' : '⏳ Lagi diproses...')
     try {
-      const videoBuf = link ? await sndDownloadLink(link) : await download(target.dl)
+      const videoBuf = target && target.type === 'video' ? await download(target.dl) : await sndDownloadLink(link)
       const r = await sndFromVideo(videoBuf)
       await sndSend(sock, groupId, m, r)
       if (!r.ogg) await reply(r.reason === 'silent' ? '🔇 Videonya hening, jadi stickernya biasa tanpa suara.' : '🔇 Videonya tidak punya suara, jadi stickernya biasa.')
-      // pesan berisi link dihapus biar rapi (kalau bot admin)
-      if (link) await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+      await tidy()
     } catch (e) {
-      console.error('/asl gagal |', e?.message || e)
+      console.error('.sa gagal |', e?.message || e)
       await reply('❌ Gagal memproses.\n(' + String(e?.message || e).slice(0, 150) + ')')
     }
     return true
   }
 
-  // /as
-  if (!target) {
-    await reply('*Cara pakai /as*\n1. Reply foto / gif / video / sticker dengan /as\n2. Reply audionya dengan /as\n(urutan boleh dibalik, maks 3 menit di antara keduanya)\n\n/asl = reply video atau kirim link video, suara video ikut jadi sticker.')
+  // ── .sac : media + suara (reply / link), urutan bebas ──
+  const items = []
+  if (target) items.push({ kind: target.type === 'audio' ? 'audio' : 'media', target })
+  if (link && (argLink || !target)) items.push({ kind: 'link', url: link })
+  if (!items.length) {
+    await reply(
+      '*Cara pakai .sac* (gabung gambar + suara)\n' +
+        '1. Reply foto / gif / video / sticker dengan .sac\n' +
+        '2. Reply audionya dengan .sac\n' +
+        '(urutan boleh dibalik, maks 3 menit di antara keduanya)\n\n' +
+        'Link juga boleh: .sac <link> (link jadi gambar kalau pasangannya audio, jadi sumber suara kalau pasangannya media). ' +
+        'Reply media/audio sambil nulis link juga langsung jadi.\n\n' +
+        '.sa = reply video atau kirim link, suara video ikut jadi sticker.'
+    )
     return true
   }
-  const kind = target.type === 'audio' ? 'audio' : 'media'
-  const other = sndPending.get(key)
-  const fresh = other && Date.now() - other.at < SND_PENDING_TTL
 
-  if (fresh && other.kind !== kind) {
-    if (busy()) { await reply('⏳ Tunggu sebentar ya.'); return true }
-    sndPending.delete(key)
-    sndLast.set(key, Date.now())
-    const media = kind === 'media' ? target : other.target
-    const audio = kind === 'audio' ? target : other.target
-    await reply('⏳ Lagi diproses...')
-    try {
-      const r = await sndMerge({ type: media.type, animated: media.animated, buf: await download(media.dl) }, await download(audio.dl))
-      await sndSend(sock, groupId, m, r)
-    } catch (e) {
-      console.error('/as gagal |', e?.message || e)
-      await reply('❌ Gagal memproses. Coba media/audio lain.\n(' + String(e?.message || e).slice(0, 150) + ')')
-    }
-  } else {
-    sndPending.set(key, { kind, target, at: Date.now() })
-    await reply(kind === 'media' ? '🖼️ Media disimpan. Sekarang reply *audionya* dengan /as' : '🎧 Audio disimpan. Sekarang reply *foto/gif/video/sticker*-nya dengan /as')
+  let pair = null
+  if (items.length === 2) pair = sndAssign(items[0], items[1]) // reply + link di pesan yang sama
+  else {
+    const other = sndPending.get(key)
+    if (other && Date.now() - other.at < SND_PENDING_TTL) pair = sndAssign(other.item, items[0])
+  }
+
+  if (!pair) {
+    const item = items[items.length - 1]
+    sndPending.set(key, { item, at: Date.now() })
+    await reply(
+      item.kind === 'media' ? '🖼️ Media disimpan. Sekarang reply *audionya* dengan .sac (atau .sac <link>)'
+      : item.kind === 'audio' ? '🎧 Audio disimpan. Sekarang reply *foto/gif/video/sticker*-nya dengan .sac (atau .sac <link>)'
+      : '🔗 Link disimpan. Sekarang reply *audio* (link jadi gambar) atau reply *media* (link jadi sumber suara), atau kirim .sac <link lain>'
+    )
+    await tidy()
+    return true
+  }
+
+  if (busy()) { await reply('⏳ Tunggu sebentar ya.'); return true }
+  sndPending.delete(key)
+  sndLast.set(key, Date.now())
+  await reply(pair.media.kind === 'link' || pair.audio.kind === 'link' ? '⏳ Mengunduh & memproses...' : '⏳ Lagi diproses...')
+  try {
+    const mi = pair.media
+    const media =
+      mi.kind === 'link'
+        ? { type: 'video', animated: false, buf: await sndDownloadLink(mi.url) }
+        : { type: mi.target.type, animated: mi.target.animated, buf: await download(mi.target.dl) }
+    const au = pair.audio
+    const audioBuf = au.kind === 'link' ? await sndDownloadLink(au.url) : await download(au.target.dl)
+    const r = await sndMerge(media, audioBuf)
+    await sndSend(sock, groupId, m, r)
+    await tidy()
+  } catch (e) {
+    console.error('.sac gagal |', e?.message || e)
+    await reply('❌ Gagal memproses. Coba media/audio lain.\n(' + String(e?.message || e).slice(0, 150) + ')')
   }
   return true
 }
@@ -704,7 +758,7 @@ async function start() {
           msg.videoMessage?.caption ||
           ''
 
-        // /as & /asl (sticker bersuara, khusus grup target)
+        // .sa & .sac (sticker bersuara, khusus grup target)
         if (await handleSoundSticker(sock, m, groupId, text.trim())) continue
 
         const sender = m.key.participant || m.participant
