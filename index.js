@@ -37,7 +37,6 @@ const save = () => fs.writeFileSync(DB, JSON.stringify(warns, null, 2))
 
 const LINK_REGEX = /(chat\.whatsapp\.com|api\.whatsapp\.com|wa\.me|wa\.link|whatsapp\.com\/(channel|invite))\/?\S*/i
 
-// ---------- helper ----------
 function unwrap(msg) {
   let x = msg
   for (let i = 0; i < 6 && x; i++) {
@@ -169,15 +168,6 @@ function wrapperName(message) {
   return 'groupStatusMessageV2'
 }
 
-function dump(obj) {
-  return JSON.stringify(obj, (k, v) => {
-    if (v && v.type === 'Buffer') return '[bin]'
-    if (v instanceof Uint8Array) return '[bin]'
-    if (typeof v === 'string' && v.length > 80) return v.slice(0, 80) + '...'
-    return v
-  }, 1)
-}
-
 function innerKeyIds(message) {
   const ids = new Set()
   const wrapper = Object.entries(unwrap(message) || message).find(([k]) => /^groupStatusMessage/i.test(k))?.[1]
@@ -193,7 +183,7 @@ function innerKeyIds(message) {
 // ═══════════════ STIKER AUDIO & MEDIA ═══════════════
 const STICKER_NAME = 'Sticker By F4ii : https://whatsapp.com/channel/0029VbEGaLG77qVQFjZ2yx1T'
 const STICKER_AUTHOR = 'F4ii'
-const SND_SECONDS = 10
+const MAX_AUDIO_SECONDS = 60 // Durasi maksimal keamanan (menyesuaikan media)
 const SND_MAX_INPUT_MB = 20
 const SND_MAX_WEBP_KB = 500
 const SND_PENDING_TTL = 3 * 60 * 1000
@@ -418,7 +408,8 @@ const SND_FIT = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512
 const sndIsAnimatedWebp = (b) => b.length > 21 && b.toString('ascii', 12, 16) === 'VP8X' && (b[20] & 0x02) !== 0
 
 async function sndAnimatedWebp(inp, out, secs) {
-  const tries = [[15, 50, secs], [15, 40, secs], [15, 30, secs], [12, 35, secs], [12, 25, secs], [10, 25, secs], [10, 18, secs], [8, 15, secs], [8, 10, secs], [6, 10, secs], [6, 8, Math.min(secs, 6)], [5, 8, Math.min(secs, 4)]]
+  const limitSecs = Math.min(secs, MAX_AUDIO_SECONDS)
+  const tries = [[15, 50, limitSecs], [15, 40, limitSecs], [15, 30, limitSecs], [12, 35, limitSecs], [12, 25, limitSecs], [10, 25, limitSecs], [10, 18, limitSecs], [8, 15, limitSecs], [8, 10, limitSecs], [6, 10, limitSecs], [6, 8, Math.min(limitSecs, 6)], [5, 8, Math.min(limitSecs, 4)]]
   const limit = SND_MAX_WEBP_KB * 1024
   for (let i = 0; i < tries.length; ) {
     const [fps, q, dur] = tries[i]
@@ -432,11 +423,12 @@ async function sndAnimatedWebp(inp, out, secs) {
 const sndStaticWebp = (inp, out) => sndRun(['-y', '-i', inp, '-frames:v', '1', '-vf', SND_FIT, '-c:v', 'libwebp', '-lossless', '0', '-q:v', '75', out])
 
 async function sndOpus(inp, out, secs) {
+  const limitSecs = Math.min(secs, MAX_AUDIO_SECONDS)
   const wav = out + '.wav'
-  await sndRun(['-y', '-i', inp, '-vn', '-t', String(secs), '-ac', '1', '-ar', '48000', wav])
+  await sndRun(['-y', '-i', inp, '-vn', '-t', String(limitSecs), '-ac', '1', '-ar', '48000', wav])
   const d = (await sndProbe(wav)).seconds
-  const loop = d >= 0.3 && d < secs - 0.05
-  await sndRun(['-y', ...(loop ? ['-stream_loop', '-1'] : []), '-i', wav, '-t', String(secs), '-c:a', 'libopus', '-b:a', '32k', out])
+  const loop = d >= 0.3 && d < limitSecs - 0.05
+  await sndRun(['-y', ...(loop ? ['-stream_loop', '-1'] : []), '-i', wav, '-t', String(limitSecs), '-c:a', 'libopus', '-b:a', '32k', out])
   return d
 }
 
@@ -475,7 +467,7 @@ async function sndFetchBuf(u, base) {
 function sndSlideshow(images, audioBuf) {
   return sndWithTmp(async (dir) => {
     const n = images.length
-    const d = Math.max(1.2, Math.min(2.5, SND_SECONDS / n))
+    const d = Math.max(1.2, Math.min(3.0, MAX_AUDIO_SECONDS / n))
     let list = ''
     images.forEach((b, i) => {
       const f = sndPath.join(dir, `i${i}.img`)
@@ -488,8 +480,12 @@ function sndSlideshow(images, audioBuf) {
     const out = sndPath.join(dir, 'slide.mp4')
     const aud = sndPath.join(dir, 'a.bin')
     if (audioBuf) fs.writeFileSync(aud, audioBuf)
+    
+    const probeAud = audioBuf ? (await sndProbe(aud)).seconds : 0
+    const finalDur = audioBuf ? Math.min(probeAud || MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS) : (n * d)
+
     await sndRun([
-      '-y', '-f', 'concat', '-safe', '0', '-i', lf, ...(audioBuf ? ['-i', aud] : []), '-t', String(SND_SECONDS),
+      '-y', '-f', 'concat', '-safe', '0', '-i', lf, ...(audioBuf ? ['-i', aud] : []), '-t', String(finalDur),
       '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=15,format=yuv420p',
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', ...(audioBuf ? ['-c:a', 'aac', '-shortest'] : ['-an']), '-movflags', '+faststart', out,
     ])
@@ -580,13 +576,14 @@ function sndFromVideo(videoBuf) {
     fs.writeFileSync(inp, videoBuf)
     const info = await sndProbe(inp)
     if (!info.video) throw new Error('ini bukan video (tidak ada gambarnya)')
-    await sndAnimatedWebp(inp, webp, SND_SECONDS)
+    const dur = Math.min(info.seconds || MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)
+    await sndAnimatedWebp(inp, webp, dur)
     const webpBuf = fs.readFileSync(webp)
     const animated = sndIsAnimatedWebp(webpBuf)
     if (!info.audio) return { webp: webpBuf, ogg: null, seconds: 0, animated, reason: 'novoice' }
-    const src = await sndOpus(inp, ogg, SND_SECONDS)
+    const src = await sndOpus(inp, ogg, dur)
     if (src < 0.3) return { webp: webpBuf, ogg: null, seconds: 0, animated, reason: 'silent' }
-    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_SECONDS, animated }
+    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: src, animated }
   })
 }
 
@@ -598,22 +595,25 @@ function sndMerge(media, audioBuf) {
     const ogg = sndPath.join(dir, 'o.ogg')
     fs.writeFileSync(med, media.buf)
     fs.writeFileSync(aud, audioBuf)
-    if (!(await sndProbe(aud)).audio) throw new Error('sumber suara tidak punya audio')
+    const audInfo = await sndProbe(aud)
+    if (!audInfo.audio) throw new Error('sumber suara tidak punya audio')
+    
+    const dur = Math.min(audInfo.seconds || MAX_AUDIO_SECONDS, MAX_AUDIO_SECONDS)
     let webpBuf
     if (media.type === 'sticker') {
       webpBuf = media.buf
     } else if (media.type === 'video') {
       if (!(await sndProbe(med)).video) throw new Error('ini bukan video (tidak ada gambarnya)')
-      await sndAnimatedWebp(med, webp, SND_SECONDS)
+      await sndAnimatedWebp(med, webp, dur)
       webpBuf = fs.readFileSync(webp)
     } else {
       await sndStaticWebp(med, webp)
       webpBuf = fs.readFileSync(webp)
     }
     const animated = sndIsAnimatedWebp(webpBuf)
-    const src = await sndOpus(aud, ogg, SND_SECONDS)
+    const src = await sndOpus(aud, ogg, dur)
     if (src < 0.3) throw new Error('audionya terlalu pendek / hening')
-    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: SND_SECONDS, animated }
+    return { webp: webpBuf, ogg: fs.readFileSync(ogg), seconds: src, animated }
   })
 }
 
@@ -768,7 +768,7 @@ async function sndConvert(cmd, media) {
     if (type === 'video') {
       const gif = cmd === 'togif'
       const live = cmd === 'tolive'
-      await sndRun(['-y', '-t', live ? '3' : gif ? String(SND_SECONDS) : '120', '-i', med, '-map', '0:v:0', ...(gif || !aud ? ['-an'] : ['-map', '0:a:0', '-c:a', 'aac']), '-vf', SND_EVEN, ...SND_VENC, out])
+      await sndRun(['-y', '-t', live ? '3' : gif ? '15' : '120', '-i', med, '-map', '0:v:0', ...(gif || !aud ? ['-an'] : ['-map', '0:a:0', '-c:a', 'aac']), '-vf', SND_EVEN, ...SND_VENC, out])
       return { kind: gif ? 'gif' : 'video', buf: fs.readFileSync(out) }
     }
 
@@ -782,7 +782,7 @@ async function sndConvert(cmd, media) {
     const live = cmd === 'tolive'
     const useAud = aud && cmd !== 'togif'
     const audLen = useAud ? (await sndProbe(aud)).seconds : 0
-    const secs = live ? 3 : useAud ? Math.min(SND_SECONDS, Math.max(1, audLen)) : cmd === 'togif' ? 4 : 3
+    const secs = live ? 3 : useAud ? Math.min(MAX_AUDIO_SECONDS, Math.max(1, audLen)) : cmd === 'togif' ? 4 : 3
     await sndRun(['-y', ...(moving ? ['-stream_loop', '-1'] : ['-loop', '1']), '-i', vis, ...(useAud ? ['-i', aud] : []), '-t', String(secs), '-map', '0:v:0', ...(useAud ? ['-map', '1:a:0', '-c:a', 'aac'] : ['-an']), '-vf', SND_EVEN, ...SND_VENC, out])
     return { kind: cmd === 'togif' ? 'gif' : 'video', buf: fs.readFileSync(out) }
   })
@@ -901,15 +901,17 @@ async function sndBrat(text, animated) {
   return sndWithTmp(async (dir) => {
     const filters = []
     let idx = 0
+    // Perbaikan error FFmpeg Filter Not Found: menghapus tanda kutip tunggal pada textfile
+    const safeFont = font.replace(/\\/g, '/').replace(/:/g, '\\:')
+    
     lay.lines.forEach((line, li) => {
       line.forEach((w, wi) => {
         const f = sndPath.join(dir, `w${idx}.txt`)
         fs.writeFileSync(f, w)
+        const safeFile = f.replace(/\\/g, '/').replace(/:/g, '\\:')
         const x = Math.round(lay.pad + metrics.width(line.slice(0, wi).join(' ') + (wi ? ' ' : '')) * lay.size)
         const y = Math.round(lay.pad + li * lay.lh)
         const en = animated ? `:enable='gte(t,${(idx * 0.45).toFixed(2)})'` : ''
-        const safeFont = font.replace(/\\/g, '/').replace(/:/g, '\\:')
-        const safeFile = f.replace(/\\/g, '/').replace(/:/g, '\\:')
         filters.push(`drawtext=fontfile='${safeFont}':textfile='${safeFile}':expansion=none:fontsize=${lay.size}:fontcolor=black:x=${x}:y=${y}${en}`)
         idx++
       })
@@ -972,13 +974,44 @@ async function handleBanSticker(sock, m, groupId, text) {
   const ids = sndIdsOf([target], meta)
   const botIds = sndIdsOf([sock.user?.id, sock.user?.lid], meta)
   if (!un && (isAdminIds(ids) || [...ids].some((x) => botIds.has(x)))) { await reply('❌ Admin dan bot tidak bisa di-ban stiker.'); return true }
+  
   const list = (bannedUsers[groupId] ||= [])
-  if (un) bannedUsers[groupId] = list.filter((e) => !e.ids.some((x) => ids.has(x)))
-  else if (!list.some((e) => e.ids.some((x) => ids.has(x)))) list.push({ ids: [...ids] })
-  saveBannedUsers()
-  await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
-  const tag = '@' + sndNorm(target)
-  await sock.sendMessage(groupId, { text: un ? `✅ ${tag} boleh kirim stiker lagi.` : `🚫 ${tag} dilarang kirim stiker apa pun di grup ini.`, mentions: [target] })
+  if (un) {
+    bannedUsers[groupId] = list.filter((e) => !e.ids.some((x) => ids.has(x)))
+    saveBannedUsers()
+    await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+    const tag = '@' + sndNorm(target)
+    await sock.sendMessage(groupId, { text: `✅ ${tag} boleh kirim stiker lagi.`, mentions: [target] })
+  } else {
+    if (!list.some((e) => e.ids.some((x) => ids.has(x)))) list.push({ ids: [...ids] })
+    saveBannedUsers()
+    await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+    
+    // HAPUS RIWAYAT STIKER SEBELUMNYA
+    try {
+      const store = await sock.loadMessages(groupId, 100)
+      let deletedCount = 0
+      for (const msg of store) {
+        if (msg.key.fromMe) continue
+        const sid = msg.key.participant || msg.participant
+        if (!sid) continue
+        if (!ids.has(sndNorm(sid))) continue
+        
+        const inner = unwrap(msg.message) || msg.message
+        if (inner?.stickerMessage) {
+          await sock.sendMessage(groupId, { delete: msg.key }).catch(() => {})
+          deletedCount++
+        }
+      }
+      const tag = '@' + sndNorm(target)
+      const textReply = `🚫 ${tag} dilarang kirim stiker apa pun di grup ini.` + (deletedCount > 0 ? `\n🗑️ ${deletedCount} stiker lamanya berhasil dihapus.` : '')
+      await sock.sendMessage(groupId, { text: textReply, mentions: [target] })
+    } catch (e) {
+      console.error('Gagal menghapus riwayat stiker:', e.message)
+      const tag = '@' + sndNorm(target)
+      await sock.sendMessage(groupId, { text: `🚫 ${tag} dilarang kirim stiker apa pun di grup ini.`, mentions: [target] })
+    }
+  }
   return true
 }
 
@@ -988,8 +1021,7 @@ const SND_MENU =
   '*🔊 Stiker Audio*\n' +
   '• *.sa* — video / link → stiker audio\n' +
   '• *.sac* — gabung media + audio (urutan bebas)\n' +
-  '• *.sap* — masukkan link ke paket stiker audio\n' +
-  '• *.saplist* — lihat paket kamu\n\n' +
+  '• *.saplist* — lihat paket stiker kamu\n\n' +
   '*🔄 Konversi*\n' +
   '• *.toimg* • *.tovideo* • *.togif*\n' +
   '• *.tolive* • *.tomp3* • *.tovn*\n\n' +
@@ -999,7 +1031,7 @@ const SND_MENU =
 
 const SAC_HELP =
   '*Stiker audio (.sac)* 🔊\n' +
-  'Gabungin media + audio jadi satu stiker audio (10 detik). Urutan bebas:\n\n' +
+  'Gabungin media + audio jadi satu stiker audio. Urutan bebas:\n\n' +
   '🖼️ *Media* = GIF, video, foto, Live Photo, atau stiker\n' +
   '🎧 *Audio* = voice note / file audio\n\n' +
   '1. Kirim salah satunya dengan *.sac*\n' +
@@ -1058,7 +1090,6 @@ async function handleStickerSuite(sock, m, groupId, text) {
   const argText = text.slice(mt[0].length)
   const argLink = sndFindUrl(argText)
   const link = argLink || (!target ? sndFindUrl(sndQuotedText(m)) : null)
-  
   const queued = async (job) => {
     const msg = await reply('⏳ Sedang memproses media, mohon tunggu...')
     const ahead = sndQueueSize(groupId)
@@ -1154,16 +1185,18 @@ async function handleStickerSuite(sock, m, groupId, text) {
           const pDir = sndPath.join(SAP_DIR, key, pack.id)
           const stickerPaths = fs.readdirSync(pDir).filter(f => f.endsWith('.webp')).sort().slice(0, 30).map(f => sndPath.join(pDir, f))
           
-          // Membaca f4ii.jpg dari folder root
           const f4Path = fs.existsSync('./f4ii.jpg') ? './f4ii.jpg' : (fs.existsSync('/data/f4ii.jpg') ? '/data/f4ii.jpg' : null)
           const coverPath = sndPath.join(pDir, 'cover.webp')
           
           if (!fs.existsSync(coverPath)) {
             if (f4Path) {
-              await sndRun(['-y', '-i', f4Path, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x1E1E1E', '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', coverPath])
+              const safeCoverPath = coverPath.replace(/\\/g, '/').replace(/:/g, '\\:')
+              await sndRun(['-y', '-i', f4Path, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x1E1E1E', '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', safeCoverPath])
             } else {
               const font = await sndEnsureFont()
-              await sndRun(['-y', '-f', 'lavfi', '-i', 'color=c=0x1E1E1E:s=512x512', '-vf', `drawtext=fontfile='${font.replace(/\\/g, '/')}':text='F4ii Bot':fontsize=80:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2`, '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', coverPath])
+              const safeFont = font.replace(/\\/g, '/').replace(/:/g, '\\:')
+              const safeCoverPath = coverPath.replace(/\\/g, '/').replace(/:/g, '\\:')
+              await sndRun(['-y', '-f', 'lavfi', '-i', 'color=c=0x1E1E1E:s=512x512', '-vf', `drawtext=fontfile='${safeFont}':text='F4ii Bot':fontsize=80:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2`, '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', safeCoverPath])
             }
           }
           stickerPaths.unshift(coverPath)
@@ -1180,7 +1213,6 @@ async function handleStickerSuite(sock, m, groupId, text) {
       return true
     }
 
-    // Deteksi format .sap link1+link2+link3 atau spasi
     let links = argText.split('+').map(s => sndFindUrl(s.trim())).filter(Boolean)
     if (!links.length) links = sndFindUrls(argText)
     if (!links.length) links = sndFindUrls(sndQuotedText(m))
