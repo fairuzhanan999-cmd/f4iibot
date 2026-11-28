@@ -14,6 +14,7 @@ const baileys = require('@whiskeysockets/baileys')
 const newId = () => (baileys.generateMessageIDV2 || baileys.generateMessageID)()
 const pino = require('pino')
 const fs = require('fs')
+const sndPath = require('path')
 
 const DATA_DIR = fs.existsSync('/data') ? '/data' : '.'
 const PHONE_NUMBER = '18723532445'
@@ -30,8 +31,8 @@ const SPAM_WARN_COOLDOWN = 30000
 
 // Grup utama (untuk validasi Private Chat)
 const TARGET_GROUPS = [
-  '120363423600392448@g.us', // Ganti dengan ID grup GB Sticker Audio²
-  '120363420363938385@g.us'  // Ganti dengan ID grup Percobaan
+  '120363423600392448@g.us', // GB Sticker Audio²
+  '120363420363938385@g.us'  // Percobaan
 ]
 
 fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -188,13 +189,12 @@ function innerKeyIds(message) {
 const STICKER_NAME = 'Sticker By F4ii : https://whatsapp.com/channel/0029VbEGaLG77qVQFjZ2yx1T'
 const STICKER_AUTHOR = 'F4ii'
 const SND_MAX_INPUT_MB = 20
-const SND_MAX_WEBP_MB = 2
+const SND_MAX_WEBP_KB = 500 // Batas aman WhatsApp
 const SND_PENDING_TTL = 3 * 60 * 1000
 const SND_COOLDOWN = 8000
 const SAP_MAX_LINKS = 10
 
 const sndOs = require('os')
-const sndPath = require('path')
 const sndCrypto = require('crypto')
 const { spawn: sndSpawn } = require('child_process')
 const sndDns = require('dns').promises
@@ -411,8 +411,7 @@ const SND_FIT = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512
 const sndIsAnimatedWebp = (b) => b.length > 21 && b.toString('ascii', 12, 16) === 'VP8X' && (b[20] & 0x02) !== 0
 
 async function sndAnimatedWebp(inp, out, secs) {
-  const limit = SND_MAX_WEBP_MB * 1048576
-  // Turunkan FPS secara ekstrem jika perlu agar tidak ada batasan ukuran
+  const limit = SND_MAX_WEBP_KB * 1024
   const tries = [[20, 60, secs], [15, 50, secs], [15, 40, secs], [12, 35, secs], [10, 30, secs], [8, 25, secs], [6, 20, secs], [4, 15, secs], [2, 10, secs]]
   for (let i = 0; i < tries.length; ) {
     const [fps, q, dur] = tries[i]
@@ -421,8 +420,8 @@ async function sndAnimatedWebp(inp, out, secs) {
     if (size <= limit) return
     i++
   }
-  // Paksa tembus berapapun ukurannya (WhatsApp mungkin menolak, tapi FFmpeg tidak akan error)
-  await sndRun(['-y', '-t', String(secs), '-i', inp, '-an', '-sn', '-vf', `fps=2,${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', '10', '-compression_level', '3', '-loop', '0', '-vsync', '0', out])
+  // Fallback paksa kecil
+  await sndRun(['-y', '-t', String(secs), '-i', inp, '-an', '-sn', '-vf', `fps=2,${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', '5', '-compression_level', '6', '-loop', '0', '-vsync', '0', out])
 }
 const sndStaticWebp = (inp, out) => sndRun(['-y', '-i', inp, '-frames:v', '1', '-vf', SND_FIT, '-c:v', 'libwebp', '-lossless', '0', '-q:v', '75', out])
 
@@ -467,10 +466,10 @@ async function sndFetchBuf(u, base) {
   return buf
 }
 
-function sndSlideshow(images, audioBuf) {
+function sndSlideshow(images, audioBuf, forceSecs = 0) {
   return sndWithTmp(async (dir) => {
     const n = images.length
-    const d = Math.max(1.2, Math.min(3.0, 60 / n))
+    const d = forceSecs > 0 ? forceSecs / n : Math.max(1.2, Math.min(3.0, 60 / n))
     let list = ''
     images.forEach((b, i) => {
       const f = sndPath.join(dir, `i${i}.img`)
@@ -485,7 +484,7 @@ function sndSlideshow(images, audioBuf) {
     if (audioBuf) fs.writeFileSync(aud, audioBuf)
     
     const probeAud = audioBuf ? (await sndProbe(aud)).seconds : 0
-    const finalDur = audioBuf ? Math.min(probeAud || 60, 60) : (n * d)
+    const finalDur = forceSecs > 0 ? forceSecs : (audioBuf ? Math.min(probeAud || 60, 60) : (n * d))
 
     await sndRun([
       '-y', '-f', 'concat', '-safe', '0', '-i', lf, ...(audioBuf ? ['-i', aud] : []), '-t', String(finalDur),
@@ -508,7 +507,7 @@ async function sndTikwm(url) {
     for (const u of images.slice(0, 15)) imgs.push(await sndFetchBuf(u, 'https://www.tikwm.com'))
     const music = d.music || d.music_info?.play
     const audio = music ? await sndFetchBuf(music, 'https://www.tikwm.com').catch(() => null) : null
-    return { type: 'slideshow', buf: await sndSlideshow(imgs, audio), count: images.length }
+    return { type: 'slideshow', buf: await sndSlideshow(imgs, audio), count: images.length, imgs, music }
   }
   const v = d.hdplay || d.play || d.wmplay
   if (!v) throw new Error('tikwm: tidak ada video')
@@ -792,7 +791,7 @@ async function sndConvert(cmd, media) {
   })
 }
 
-// ── Brat ──
+// ── Brat (Menggunakan Sharp & SVG - Bebas Error FFmpeg) ──
 let sndFontPath = null
 function sndFindFont() {
   if (sndFontPath) return sndFontPath
@@ -800,133 +799,72 @@ function sndFindFont() {
   try { cands.push(require.resolve('dejavu-fonts-ttf/ttf/DejaVuSansCondensed.ttf')) } catch {}
   cands.push(sndPath.resolve(DATA_DIR, 'brat-font.ttf'), '/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf', '/usr/share/fonts/dejavu/DejaVuSansCondensed.ttf', '/usr/share/fonts/TTF/DejaVuSansCondensed.ttf', '/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf')
   for (const f of cands) if (fs.existsSync(f)) return (sndFontPath = f)
-  const found = []
-  const walk = (d, depth) => {
-    if (depth > 4) return
-    let ents = []
-    try { ents = fs.readdirSync(d, { withFileTypes: true }) } catch { return }
-    for (const e of ents) {
-      const p = sndPath.join(d, e.name)
-      if (e.isDirectory()) walk(p, depth + 1)
-      else if (/\.ttf$/i.test(e.name) && !/(bold|italic|oblique|mono|symbol|emoji)/i.test(e.name)) found.push(p)
-    }
-  }
-  for (const d of ['/usr/share/fonts', '/usr/local/share/fonts', '/nix/store']) walk(d, 0)
-  found.sort((a, b) => (/(condensed|narrow)/i.test(b) ? 1 : 0) - (/(condensed|narrow)/i.test(a) ? 1 : 0))
-  if (found[0]) return (sndFontPath = found[0])
   return null
 }
-async function sndEnsureFont() {
-  const f = sndFindFont()
-  if (f) return f
-  const dest = sndPath.resolve(DATA_DIR, 'brat-font.ttf')
-  const r = await fetch('https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSansCondensed.ttf', { signal: AbortSignal.timeout(60000) })
-  if (!r.ok) throw new Error('font untuk Brat tidak tersedia di server')
-  fs.writeFileSync(dest, Buffer.from(await r.arrayBuffer()))
-  return (sndFontPath = dest)
-}
-function sndFontMetrics(file) {
-  try {
-    const b = fs.readFileSync(file)
-    const tables = {}
-    for (let i = 0; i < b.readUInt16BE(4); i++) {
-      const o = 12 + 16 * i
-      tables[b.toString('ascii', o, o + 4)] = { off: b.readUInt32BE(o + 8) }
-    }
-    const upm = b.readUInt16BE(tables.head.off + 18)
-    const numHM = b.readUInt16BE(tables.hhea.off + 34)
-    const cm = tables.cmap.off
-    let sub4 = 0, sub12 = 0
-    for (let i = 0; i < b.readUInt16BE(cm + 2); i++) {
-      const pid = b.readUInt16BE(cm + 4 + 8 * i), eid = b.readUInt16BE(cm + 6 + 8 * i), off = cm + b.readUInt32BE(cm + 8 + 8 * i), fmt = b.readUInt16BE(off)
-      if (fmt === 4 && ((pid === 3 && eid === 1) || pid === 0)) sub4 = off
-      if (fmt === 12 && ((pid === 3 && eid === 10) || pid === 0)) sub12 = off
-    }
-    const glyphOf = (cp) => {
-      if (sub12) {
-        const n = b.readUInt32BE(sub12 + 12)
-        for (let g = 0; g < n; g++) {
-          const o = sub12 + 16 + 12 * g, s = b.readUInt32BE(o), e = b.readUInt32BE(o + 4)
-          if (cp >= s && cp <= e) return b.readUInt32BE(o + 8) + cp - s
-        }
-      }
-      if (sub4 && cp < 0x10000) {
-        const segX2 = b.readUInt16BE(sub4 + 6), endO = sub4 + 14, startO = endO + segX2 + 2, deltaO = startO + segX2, rangeO = deltaO + segX2
-        for (let i = 0; i < segX2 / 2; i++) {
-          if (cp <= b.readUInt16BE(endO + 2 * i)) {
-            if (cp < b.readUInt16BE(startO + 2 * i)) return 0
-            const ro = b.readUInt16BE(rangeO + 2 * i), delta = b.readInt16BE(deltaO + 2 * i)
-            if (ro === 0) return (cp + delta) & 0xffff
-            const g = b.readUInt16BE(rangeO + 2 * i + ro + 2 * (cp - b.readUInt16BE(startO + 2 * i)))
-            return g === 0 ? 0 : (g + delta) & 0xffff
-          }
-        }
-      }
-      return 0
-    }
-    const adv = (g) => b.readUInt16BE(tables.hmtx.off + Math.min(g, numHM - 1) * 4)
-    return { width: (s) => [...s].reduce((w, ch) => w + adv(glyphOf(ch.codePointAt(0))) / upm, 0) }
-  } catch { return { width: (s) => String(s).length * 0.5 } }
-}
-function sndBratLayout(words, metrics) {
+
+async function sndBrat(text, animated) {
+  let sharp
+  try { sharp = require('sharp') } catch { throw new Error('Modul sharp belum terpasang.') }
+  
+  const words = text.toLowerCase().replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).slice(0, 40)
+  if (!words.length) throw new Error('teksnya kosong')
+  
+  // Layout calculation
   const pad = 26, maxW = 512 - 2 * pad
-  for (let size = 176; size >= 22; size -= 4) {
-    const lines = []
+  let size = 176, lines = []
+  for (; size >= 22; size -= 4) {
+    lines = []
     let cur = [], ok = true
+    // Perkiraan kasar lebar huruf di SVG: 0.55 * fontSize
     for (const w of words) {
-      if (metrics.width(w) * size > maxW) { ok = false; break }
+      if (w.length * 0.55 * size > maxW) { ok = false; break }
       const t = [...cur, w].join(' ')
-      if (!cur.length || metrics.width(t) * size <= maxW) cur.push(w)
+      if (!cur.length || t.length * 0.55 * size <= maxW) cur.push(w)
       else { lines.push(cur); cur = [w] }
     }
     if (!ok) continue
     if (cur.length) lines.push(cur)
-    const lh = size * 1.1
-    if (lines.length * lh <= 512 - 2 * pad) return { size, lines, lh, pad }
+    if (lines.length * (size * 1.1) <= 512 - 2 * pad) break
   }
-  const size = 22, lines = []
-  let cur = []
-  for (const w of words) {
-    const t = [...cur, w].join(' ')
-    if (!cur.length || metrics.width(t) * size <= maxW) cur.push(w)
-    else { lines.push(cur); cur = [w] }
-  }
-  if (cur.length) lines.push(cur)
-  const lh = size * 1.1
-  return { size, lines: lines.slice(0, Math.floor((512 - 2 * pad) / lh)), lh, pad }
-}
-
-async function sndBrat(text, animated) {
-  const font = await sndEnsureFont()
-  const metrics = sndFontMetrics(font)
-  const words = text.toLowerCase().replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).slice(0, 40)
-  if (!words.length) throw new Error('teksnya kosong')
-  const lay = sndBratLayout(words, metrics)
-  return sndWithTmp(async (dir) => {
-    const filters = []
+  
+  const svgForFrame = (activeIdx = -1) => {
+    let svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg">`
+    svg += `<rect width="512" height="512" fill="#8ACE00" />`
     let idx = 0
-    // Menggunakan nama file text yang aman tanpa tanda kutip bermasalah
-    const safeFont = font.replace(/\\/g, '/').replace(/:/g, '\\:')
-    
-    lay.lines.forEach((line, li) => {
+    const lh = size * 1.1
+    lines.forEach((line, li) => {
       line.forEach((w, wi) => {
-        const f = sndPath.join(dir, `w${idx}.txt`).replace(/\\/g, '/').replace(/:/g, '\\:')
-        fs.writeFileSync(sndPath.join(dir, `w${idx}.txt`), w)
-        const x = Math.round(lay.pad + metrics.width(line.slice(0, wi).join(' ') + (wi ? ' ' : '')) * lay.size)
-        const y = Math.round(lay.pad + li * lay.lh)
-        const en = animated ? `:enable='gte(t,${(idx * 0.45).toFixed(2)})'` : ''
-        // Menggunakan textfile langsung (FFmpeg biasanya lebih toleran dengan textfile dibanding text)
-        filters.push(`drawtext=fontfile='${safeFont}':textfile='${f}':expansion=none:fontsize=${lay.size}:fontcolor=black:x=${x}:y=${y}${en}`)
+        if (animated && idx > activeIdx) { idx++; return }
+        const x = Math.round(pad + line.slice(0, wi).join(' ').length * 0.55 * size + (wi ? 0.55 * size : 0))
+        const y = Math.round(pad + li * lh + size * 0.8) // baseline
+        const safeW = w.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        svg += `<text x="${x}" y="${y}" font-family="Arial, sans-serif" font-weight="bold" font-size="${size}" fill="black">${safeW}</text>`
         idx++
       })
     })
-    const vf = [...filters, 'gblur=sigma=1.4', 'format=yuv420p'].join(',')
+    svg += `</svg>`
+    return Buffer.from(svg)
+  }
+
+  return sndWithTmp(async (dir) => {
     const out = sndPath.join(dir, 'brat.webp')
     if (!animated) {
-      await sndRun(['-y', '-f', 'lavfi', '-i', 'color=c=0x8ACE00:s=512x512:d=1:r=10', '-vf', vf, '-frames:v', '1', '-c:v', 'libwebp', '-lossless', '0', '-q:v', '85', out])
+      await sharp(svgForFrame(-1)).webp({ quality: 85 }).toFile(out)
     } else {
-      const dur = (idx * 0.45 + 1.6).toFixed(2)
-      await sndRun(['-y', '-f', 'lavfi', '-i', `color=c=0x8ACE00:s=512x512:d=${dur}:r=10`, '-vf', vf, '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60', '-compression_level', '3', '-loop', '0', '-vsync', '0', out])
+      // Animated: buat frame PNG per kata, gabung pakai FFmpeg
+      let idx = 0
+      const totalWords = words.length
+      for (let i = 0; i < totalWords; i++) {
+        const framePath = sndPath.join(dir, `f${String(i).padStart(3, '0')}.png`)
+        await sharp(svgForFrame(i)).png().toFile(framePath)
+      }
+      // Frame terakhir (semua kata muncul) di-hold lebih lama
+      const dur = (totalWords * 0.45 + 1.6).toFixed(2)
+      await sndRun([
+        '-y', '-framerate', '1/0.45', '-i', sndPath.join(dir, 'f%03d.png'),
+        '-vf', `tpad=stop_mode=clone:stop_duration=1.6,fps=15,scale=512:512`,
+        '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60', '-compression_level', '3', '-loop', '0', '-vsync', '0', out
+      ])
     }
     return fs.readFileSync(out)
   })
@@ -942,7 +880,6 @@ const sapPacks = (key) => (sapDb.users[key] ||= { packs: [] }).packs
 const sapNaming = new Map()
 const sapBatch = new Map()
 const sapTikTok = new Map()
-const sapDeletePending = new Map()
 
 // ── Ban Sticker ──
 const BANU_FILE = sndPath.resolve(DATA_DIR, 'banned-sticker-users.json')
@@ -960,7 +897,7 @@ function sndStickerBanned(groupId, m, msg) {
   const list = bannedUsers[groupId]
   if (!list || !list.length) return false
   const inner = unwrap(msg) || msg
-  if (!inner.stickerMessage) return false
+  if (!inner.stickerMessage && !inner.audioStickerMessage) return false
   const ids = [m.key.participant, m.key.participantAlt, m.key.participantPn, m.participant].filter(Boolean).map(sndNorm)
   return list.some((e) => e.ids.some((x) => ids.includes(x)))
 }
@@ -990,9 +927,11 @@ async function handleBanSticker(sock, m, groupId, text) {
   } else {
     if (!list.some((e) => e.ids.some((x) => ids.has(x)))) list.push({ ids: [...ids] })
     saveBannedUsers()
+    
+    // Hapus pesan command
     await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
     
-    // Hapus pesan target (karena command reply .bansticker)
+    // Hapus pesan replyan target
     if (sndContext(m.message)?.stanzaId) {
       await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: sndContext(m.message).stanzaId, participant: target } }).catch(()=>{})
     }
@@ -1004,13 +943,13 @@ async function handleBanSticker(sock, m, groupId, text) {
       for (const msg of store) {
         if (msg.key.fromMe) continue
         const sid = msg.key.participant || msg.participant
-        if (!sid) continue
-        if (!ids.has(sndNorm(sid))) continue
+        if (!sid || !ids.has(sndNorm(sid))) continue
         
         const inner = unwrap(msg.message) || msg.message
-        if (inner?.stickerMessage) {
+        if (inner?.stickerMessage || inner?.audioStickerMessage) {
           await sock.sendMessage(groupId, { delete: msg.key }).catch(() => {})
           deletedCount++
+          await new Promise(r => setTimeout(r, 300)) // Jeda agar tidak di-ignore WA
         }
       }
       const tag = '@' + sndNorm(target)
@@ -1044,7 +983,7 @@ const SND_MENU_ADMIN =
   '\n\n*🛡️ MENU ADMIN*\n' +
   '• *.sapnew <nama>* — buat paket baru\n' +
   '• *.sap <link1>+<link2>* — masukkan link ke paket\n' +
-  '• *.sapdelete* — hapus paket stiker\n' +
+  '• *.sapdelete<nomor>* — hapus paket stiker\n' +
   '• *.bansticker* — larang & hapus stiker orang\n' +
   '• *.unbansticker* — buka larangan stiker'
 
@@ -1072,7 +1011,6 @@ setInterval(() => {
   for (const [k, v] of sapNaming) if (now - v.at > SND_PENDING_TTL) sapNaming.delete(k)
   for (const [k, v] of sapBatch) if (now - v.at > 5 * 60 * 1000) sapBatch.delete(k)
   for (const [k, v] of sapTikTok) if (now - v.at > 5 * 60 * 1000) sapTikTok.delete(k)
-  for (const [k, v] of sapDeletePending) if (now - v.at > 5 * 60 * 1000) sapDeletePending.delete(k)
 }, 60000).unref()
 
 async function sapCreate(sock, m, groupId, key, raw) {
@@ -1091,7 +1029,7 @@ async function sapAsk(sock, m, groupId, key) {
 }
 
 // ═══════════════ COMMAND HANDLER ═══════════════
-const SND_CMD_RE = /^\.(sapnew|saplist|sapdelete|sap\d*|sac|sa(?: d\d+)?|menu|toimg|tovideo|togif|tolive|tomp3|tovn|bratvid|brat)(?=\s|$)/i
+const SND_CMD_RE = /^\.(sapnew|saplist|sapdelete\d+|sap\d+|sac|sa(?: d\d+)?|menu|toimg|tovideo|togif|tolive|tomp3|tovn|bratvid|brat|slide)(?=\s|$)/i
 
 async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
   const key = sndUserKey(m)
@@ -1122,7 +1060,14 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
         console.error(`.${cmd} gagal |`, e?.message || e)
         await reply('❌ Gagal memproses.\n' + sndFriendly(e)).catch(() => {})
       } finally {
+        // Hapus pesan proses
         await sock.sendMessage(groupId, { delete: msg.key }).catch(() => {})
+        // Hapus pesan command dan pesan yang di-reply
+        await sock.sendMessage(groupId, { delete: m.key }).catch(() => {})
+        const context = sndContext(m.message)
+        if (context?.stanzaId) {
+          await sock.sendMessage(groupId, { delete: { remoteJid: groupId, fromMe: false, id: context.stanzaId, participant: context.participant } }).catch(() => {})
+        }
       }
     }).catch(() => {})
   }
@@ -1142,8 +1087,9 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
 
   if (sapTikTok.has(key)) {
     const tData = sapTikTok.get(key)
-    if (/^\d+$/.test(text.trim())) {
-      const idx = parseInt(text.trim()) - 1
+    const slideMt = /^\.slide\s+(\d+)$/i.exec(text.trim())
+    if (slideMt) {
+      const idx = parseInt(slideMt[1]) - 1
       if (idx < 0 || idx >= tData.imgs.length) {
         await reply(`❌ Nomor tidak valid. Pilih 1 - ${tData.imgs.length}, atau 0 untuk semua.`)
       } else {
@@ -1157,27 +1103,6 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
           const r = await sndFromVideo(buf)
           await sndSend(sock, groupId, m, r)
         })
-      }
-      return true
-    }
-  }
-
-  if (sapDeletePending.has(key)) {
-    const delData = sapDeletePending.get(key)
-    if (/^\d+$/.test(text.trim())) {
-      const idx = parseInt(text.trim()) - 1
-      const packs = sapPacks(key)
-      if (idx === -1) {
-        sapDeletePending.delete(key)
-        await reply('Dibatalkan.')
-      } else if (idx < 0 || idx >= packs.length) {
-        await reply(`❌ Nomor tidak valid. Pilih 1 - ${packs.length}.`)
-      } else {
-        const packName = packs[idx].name.split(' Sticker By')[0]
-        packs.splice(idx, 1)
-        sapSave()
-        sapDeletePending.delete(key)
-        await reply(`✅ Paket *${packName}* berhasil dihapus.`)
       }
       return true
     }
@@ -1206,12 +1131,19 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
     return true
   }
 
-  if (cmd === 'sapdelete') {
+  if (/^sapdelete\d+/i.test(cmd)) {
+    const n = parseInt(cmd.replace('sapdelete', ''), 10)
     const packs = sapPacks(key)
-    if (!packs.length) { await reply('Kamu belum punya paket.'); return true }
-    sapDeletePending.set(key, { groupId, at: Date.now() })
-    const list = packs.map((p, i) => `*.sapdelete${i + 1}* — ${p.name.split(' Sticker By')[0]}`).join('\n')
-    await reply(`🗑️ Pilih paket yang ingin dihapus:\n\n${list}\n\nAtau balas dengan nomor (misal: 1).`)
+    if (n > 0 && n <= packs.length) {
+      const packName = packs[n - 1].name.split(' Sticker By')[0]
+      const pDir = sndPath.join(SAP_DIR, key, packs[n - 1].id)
+      if (fs.existsSync(pDir)) fs.rmSync(pDir, { recursive: true, force: true })
+      packs.splice(n - 1, 1)
+      sapSave()
+      await reply(`✅ Paket *${packName}* berhasil dihapus.`)
+    } else {
+      await reply('❌ Nomor paket tidak valid.')
+    }
     return true
   }
 
@@ -1255,16 +1187,17 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
           const coverPath = sndPath.join(pDir, 'cover.webp')
           if (!fs.existsSync(coverPath)) {
             let f4Path = null
-            const possiblePaths = ['./f4ii.png', './f4ii.jpg', '/data/f4ii.png', '/data/f4ii.jpg']
-            for (const p of possiblePaths) {
+            for (const p of ['./f4ii.png', './f4ii.jpg', '/data/f4ii.png', '/data/f4ii.jpg']) {
               if (fs.existsSync(p)) { f4Path = p; break }
             }
+            let sharp
+            try { sharp = require('sharp') } catch { throw new Error('modul sharp belum terpasang') }
+            
             if (f4Path) {
-              await sndRun(['-y', '-i', f4Path, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x1E1E1E', '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', `"${coverPath}"`])
+              await sharp(f4Path).resize(512, 512, { fit: 'contain', background: { r: 30, g: 30, b: 30, alpha: 1 } }).webp({ quality: 80 }).toFile(coverPath)
             } else {
-              const font = await sndEnsureFont()
-              const safeFont = font.replace(/\\/g, '/')
-              await sndRun(['-y', '-f', 'lavfi', '-i', 'color=c=0x1E1E1E:s=512x512', '-vf', `drawtext=fontfile='${safeFont}':text='F4ii Bot':fontsize=80:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2`, '-frames:v', '1', '-c:v', 'libwebp', '-q:v', '80', `"${coverPath}"`])
+              const svg = `<svg width="512" height="512" xmlns="http://www.w3.org/2000/svg"><rect width="512" height="512" fill="#1E1E1E"/><text x="256" y="256" font-family="Arial, sans-serif" font-weight="bold" font-size="80" fill="white" text-anchor="middle" dominant-baseline="middle">F4ii Bot</text></svg>`
+              await sharp(Buffer.from(svg)).webp({ quality: 80 }).toFile(coverPath)
             }
           }
           stickerPaths.unshift(coverPath)
@@ -1322,7 +1255,7 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
           const r = await fetch('https://www.tikwm.com/api/?hd=1&url=' + encodeURIComponent(link), { headers: { 'user-agent': SND_UA } }).then(x=>x.json())
           if (r.code === 0 && r.data.images?.length) {
             sapTikTok.set(key, { groupId, at: Date.now(), imgs: r.data.images, music: r.data.music })
-            let msg = `🖼️ *Foto TikTok terdeteksi* (${r.data.images.length} slide).\nPilih nomor slide (1 - ${r.data.images.length}) atau ketik *0* untuk memproses semuanya.`
+            let msg = `🖼️ *Foto TikTok terdeteksi* (${r.data.images.length} slide).\nPilih nomor slide dengan *.slide <nomor>* (misal: .slide 1) atau *.slide 0* untuk memproses semuanya.`
             await reply(msg)
             return
           }
