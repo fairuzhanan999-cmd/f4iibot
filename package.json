@@ -1,12 +1,11 @@
 {
   "name": "f4ii-bot",
-  "version": "1.1.0",
+  "version": "1.0.0",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
-  "engines": { "node": ">=20" },
   "dependencies": {
-    "@itsliaaa/baileys": "^0.5.6",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@itsliaaa/baileys": "latest",
+    "@whiskeysockets/baileys": "latest",
     "@napi-rs/canvas": "^0.1.65",
     "better-sqlite3": "^11.0.0",
     "ffmpeg-static": "^5.2.0",
