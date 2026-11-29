@@ -2359,12 +2359,13 @@ async function start() {
   if (starting || Date.now() - lastStart < 2000) return
   starting = true
   lastStart = Date.now()
-  let sock
+  let sock, saveCreds
   try {
-    const { state, saveCreds } = await useMultiFileAuthState(`${DATA_DIR}/session`)
+    const auth = await useMultiFileAuthState(`${DATA_DIR}/session`)
+    saveCreds = auth.saveCreds
     let version
     try { version = (await fetchLatestBaileysVersion()).version } catch {}
-    sock = makeWASocket({ version, auth: state, browser: Browsers.ubuntu('Chrome'), logger: pino({ level: 'silent' }) })
+    sock = makeWASocket({ version, auth: auth.state, browser: Browsers.ubuntu('Chrome'), logger: pino({ level: 'silent' }) })
   } catch (e) {
     starting = false
     console.error('Koneksi gagal dibuat |', e?.message || e)
