@@ -6,7 +6,7 @@
 
 // Fork @itsliaaa/baileys = drop-in Baileys v7 + dukungan kirim Paket Stiker (stickerPack)
 let baileys
-try { baileys = require('@itsliaaa/baileys') } catch { baileys = require('@whiskeysockets/baileys') }
+try { baileys = process.env.USE_FORK === '0' ? require('@whiskeysockets/baileys') : require('@itsliaaa/baileys') } catch (e) { console.error('load baileys gagal |', e?.message || e); baileys = require('@whiskeysockets/baileys') }
 const makeWASocket = baileys.makeWASocket || baileys.default
 const { useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion } = baileys
 const newId = () => (baileys.generateMessageIDV2 || baileys.generateMessageID)()
