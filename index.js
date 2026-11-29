@@ -4,14 +4,11 @@
 // Butuh: npm i @whiskeysockets/baileys pino ffmpeg-static sharp @napi-rs/canvas
 // Jalankan: node index.js (login pairing code ke nomor bot)
 
-const {
-  default: makeWASocket,
-  useMultiFileAuthState,
-  DisconnectReason,
-  Browsers,
-  fetchLatestBaileysVersion,
-} = require('@whiskeysockets/baileys')
-const baileys = require('@whiskeysockets/baileys')
+// Fork @itsliaaa/baileys = drop-in Baileys v7 + dukungan kirim Paket Stiker (stickerPack)
+let baileys
+try { baileys = require('@itsliaaa/baileys') } catch { baileys = require('@whiskeysockets/baileys') }
+const makeWASocket = baileys.makeWASocket || baileys.default
+const { useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion } = baileys
 const newId = () => (baileys.generateMessageIDV2 || baileys.generateMessageID)()
 const pino = require('pino')
 const fs = require('fs')
@@ -190,7 +187,7 @@ function innerKeyIds(message) {
 const STICKER_NAME = 'Sticker By F4ii : https://whatsapp.com/channel/0029VbEGaLG77qVQFjZ2yx1T'
 const STICKER_AUTHOR = 'F4ii'
 const SND_MAX_INPUT_MB = 20
-const SND_MAX_WEBP_KB = 500
+const SND_MAX_WEBP_KB = 900
 const SND_PENDING_TTL = 3 * 60 * 1000
 const SND_COOLDOWN = 8000
 const SAP_MAX_LINKS = 10
@@ -411,13 +408,13 @@ async function sndWithTmp(fn) {
 const SND_FIT = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=yuv420p'
 const sndIsAnimatedWebp = (b) => b.length > 21 && b.toString('ascii', 12, 16) === 'VP8X' && (b[20] & 0x02) !== 0
 
-// Ringan untuk free tier: fps menyesuaikan durasi, percobaan sedikit, kompresi cepat
+// Prioritaskan fps tinggi (smooth); kualitas yang diturunkan dulu, bukan fps
 async function sndAnimatedWebp(inp, out, secs) {
   const limit = SND_MAX_WEBP_KB * 1024
-  const f = secs <= 6 ? 15 : secs <= 15 ? 12 : secs <= 30 ? 10 : 8
-  const tries = [[f, 45], [f, 35], [Math.max(f - 3, 6), 30], [Math.max(f - 5, 5), 25], [5, 20], [4, 15], [3, 10]]
+  const f = secs <= 15 ? 15 : secs <= 30 ? 12 : 10
+  const tries = [[f, 40], [f, 30], [f, 22], [Math.max(f - 3, 8), 20], [Math.max(f - 3, 8), 14], [8, 12], [6, 10], [4, 10]]
   for (const [fps, q] of tries) {
-    await sndRun(['-y', '-threads', '2', '-t', String(secs), '-i', inp, '-an', '-sn', '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '1', '-loop', '0', '-vsync', '0', out])
+    await sndRun(['-y', '-threads', '2', '-t', String(secs), '-i', inp, '-an', '-sn', '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '2', '-loop', '0', '-vsync', '0', out])
     if (fs.statSync(out).size <= limit) return
   }
 }
@@ -1045,21 +1042,27 @@ setInterval(() => {
   for (const [k, v] of sapTikTok) if (now - v.at > 5 * 60 * 1000) sapTikTok.delete(k)
 }, 60000).unref()
 
-// Kirim paket stiker WhatsApp (fallback: stiker biasa dengan exif nama paket)
+// Kirim Paket Stiker WhatsApp (butuh fork @itsliaaa/baileys)
 async function sendPack(sock, groupId, quoted, name, webps) {
   const sharp = require('sharp')
   const f4 = ['./F4iiBot.png', './F4iiBot.jpg', '/data/F4iiBot.png', '/data/F4iiBot.jpg'].find((p) => fs.existsSync(p))
   if (!f4) throw new Error('F4iiBot.png tidak ditemukan')
   const cover = await sharp(f4).resize(512, 512, { fit: 'contain', background: { r: 255, g: 255, b: 255, alpha: 1 } }).webp({ quality: 80 }).toBuffer()
   const clean = name.split(' Sticker By')[0]
-  const stickers = (webps.length ? webps : [cover]).slice(0, 30).map((data) => ({ data, emojis: ['🎵'] }))
+  const list = webps.length ? webps : [cover]
   try {
-    await sock.sendMessage(groupId, { stickerPack: { name: clean, publisher: 'F4ii Bot', description: 'Sticker By F4ii', cover, stickers } }, { quoted })
+    await sock.sendMessage(groupId, {
+      cover,
+      stickers: list.slice(0, 30).map((data) => ({ data })),
+      name: clean,
+      publisher: 'F4ii Bot',
+      description: 'Sticker By F4ii',
+    }, { quoted })
     return 'pack'
   } catch (e) {
     console.error('stickerPack gagal |', e?.message || e)
     await sock.sendMessage(groupId, { sticker: sndAddExif(cover, name, 'F4ii Bot') }, { quoted })
-    return 'sticker'
+    return 'sticker:' + String(e?.message || e).slice(0, 80)
   }
 }
 
@@ -1071,7 +1074,7 @@ async function sapCreate(sock, m, groupId, key, raw) {
 
   try {
     const r = await sendPack(sock, groupId, m, pack.name, [])
-    await sock.sendMessage(groupId, { text: `✅ Paket *${clean}* dibuat!\n` + (r === 'pack' ? 'Klik "Tambah ke WhatsApp" pada paket di atas.' : 'Tekan lama stiker di atas → "Tambah ke paket stiker".') }, { quoted: m })
+    await sock.sendMessage(groupId, { text: `✅ Paket *${clean}* dibuat!\n` + (r === 'pack' ? 'Klik "Tambah ke WhatsApp" pada paket di atas.' : `⚠️ Paket gagal dikirim (${r.slice(8)}), jadi dikirim sebagai stiker biasa.`) }, { quoted: m })
   } catch (e) {
     console.error('sapnew gagal |', e?.message || e)
     await sock.sendMessage(groupId, { text: `✅ Paket *${clean}* dibuat, tapi cover gagal dikirim: ${String(e.message).slice(0, 80)}` }, { quoted: m })
@@ -1358,7 +1361,7 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
       if (out.kind === 'image') await sock.sendMessage(groupId, { image: out.buf }, q)
       else if (out.kind === 'video') await sock.sendMessage(groupId, { video: out.buf, mimetype: 'video/mp4' }, q)
       else if (out.kind === 'gif') await sock.sendMessage(groupId, { video: out.buf, mimetype: 'video/mp4', gifPlayback: true }, q)
-      else if (out.kind === 'live') await sock.sendMessage(groupId, { document: out.buf, mimetype: 'image/jpeg', fileName: `MVIMG_${Date.now()}.jpg`, caption: '📸 Live Photo (Motion Photo)' }, q)
+      else if (out.kind === 'live') await sock.sendMessage(groupId, { image: out.buf, mimetype: 'image/jpeg', caption: '📸 Live Photo' }, q)
       else if (out.kind === 'audio') await sock.sendMessage(groupId, { audio: out.buf, mimetype: 'audio/mpeg' }, q)
       else await sock.sendMessage(groupId, { audio: out.buf, mimetype: 'audio/ogg; codecs=opus', ptt: true }, q)
     })
