@@ -24,7 +24,7 @@ const DATA_DIR = (() => {
   }
   return '.'
 })()
-const PHONE_NUMBER = '18723532445'
+const PHONE_NUMBER = process.env.PHONE_NUMBER || ''
 const envInt = (name, def, min, max) => {
   const n = parseInt(process.env[name], 10)
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def
@@ -2377,11 +2377,24 @@ async function start() {
   sock.ev.on('creds.update', saveCreds)
 
   if (!sock.authState.creds.registered) {
-    await sleep(3000)
-    try {
-      const code = await sock.requestPairingCode(PHONE_NUMBER)
-      console.log('PAIRING CODE:', String(code).match(/.{1,4}/g).join('-'))
-    } catch (e) { console.error('Pairing code gagal |', e?.message || e) }
+    if (!PHONE_NUMBER) {
+      console.error('ERROR: Set variabel PHONE_NUMBER dulu (contoh: PHONE_NUMBER=628123456789 node index.js)')
+    } else {
+      await sleep(3000)
+      let retries = 3
+      while (retries-- > 0) {
+        try {
+          const code = await sock.requestPairingCode(PHONE_NUMBER.replace(/[^0-9]/g, ''))
+          console.log('╔══════════════════════╗')
+          console.log('║  PAIRING CODE:', String(code).match(/.{1,4}/g).join('-'), '  ║')
+          console.log('╚══════════════════════╝')
+          break
+        } catch (e) {
+          console.error('Pairing code gagal |', e?.message || e)
+          if (retries > 0) { console.log(`Coba lagi dalam 5 detik... (${retries} sisa)`); await sleep(5000) }
+        }
+      }
+    }
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
