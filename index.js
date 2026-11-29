@@ -408,13 +408,25 @@ async function sndWithTmp(fn) {
 const SND_FIT = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=yuv420p'
 const sndIsAnimatedWebp = (b) => b.length > 21 && b.toString('ascii', 12, 16) === 'VP8X' && (b[20] & 0x02) !== 0
 
-// Prioritaskan fps tinggi (smooth); kualitas yang diturunkan dulu, bukan fps
+// FIX BUG 2: Smooth animation — hapus -vsync 0 (bikin VFR), naikkan threads & compression_level
+// Prioritaskan turunkan kualitas dulu sebelum turunkan fps agar tetap smooth
 async function sndAnimatedWebp(inp, out, secs) {
   const limit = SND_MAX_WEBP_KB * 1024
   const f = secs <= 15 ? 15 : secs <= 30 ? 12 : 10
-  const tries = [[f, 40], [f, 30], [f, 22], [Math.max(f - 3, 8), 20], [Math.max(f - 3, 8), 14], [8, 12], [6, 10], [4, 10]]
+  const tries = [
+    [f, 40], [f, 30], [f, 22], [f, 16],
+    [Math.max(f - 3, 8), 16], [Math.max(f - 3, 8), 12],
+    [8, 10], [6, 10], [4, 8]
+  ]
   for (const [fps, q] of tries) {
-    await sndRun(['-y', '-threads', '2', '-t', String(secs), '-i', inp, '-an', '-sn', '-vf', `fps=${fps},${SND_FIT}`, '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q), '-compression_level', '2', '-loop', '0', '-vsync', '0', out])
+    await sndRun([
+      '-y', '-threads', '4', '-t', String(secs), '-i', inp,
+      '-an', '-sn',
+      '-vf', `fps=${fps},${SND_FIT}`,
+      '-c:v', 'libwebp', '-lossless', '0', '-q:v', String(q),
+      '-compression_level', '4', '-loop', '0',
+      out
+    ])
     if (fs.statSync(out).size <= limit) return
   }
 }
@@ -498,7 +510,6 @@ async function sndTikwm(url) {
   const d = j.data
   const images = Array.isArray(d.images) ? d.images.filter(Boolean) : []
   if (images.length) {
-    // Slideshow: jangan render video di sini (berat). Cukup kembalikan daftar gambar.
     return { type: 'slideshow', buf: null, count: images.length, imgs: images, music: d.music || d.music_info?.play }
   }
   const v = d.hdplay || d.play || d.wmplay
@@ -562,7 +573,6 @@ async function sndDownloadLink(url) {
   }
 }
 
-// Download untuk .sap / .sac: slideshow otomatis dirender jadi video
 async function sndDownloadAsVideo(url) {
   const dl = await sndDownloadLink(url)
   if (dl.type === 'slideshow') {
@@ -624,6 +634,11 @@ function sndMerge(media, audioBuf, forceSecs = 0) {
   })
 }
 
+// FIX BUG 4: Cache OGG stiker audio yang dikirim bot, untuk fallback .tomp3
+// WhatsApp kadang strip audioMessage dari quoted message, jadi pakai cache ini
+const audioOggCache = new Map() // msgId → Buffer (ogg)
+const AUDIO_OGG_CACHE_MAX = 100
+
 async function sndSend(sock, jid, quoted, { webp, ogg, seconds, animated }) {
   const tagged = sndAddExif(webp)
   if (!ogg) return sock.sendMessage(jid, { sticker: tagged, isAnimated: animated }, { quoted })
@@ -635,7 +650,11 @@ async function sndSend(sock, jid, quoted, { webp, ogg, seconds, animated }) {
   const s = await baileys.prepareWAMessageMedia({ sticker: tagged, isAnimated: animated }, up)
   const a = await baileys.prepareWAMessageMedia({ audio: ogg, mimetype: 'audio/ogg; codecs=opus' }, up)
   const stickerMessage = { ...s.stickerMessage, mimetype: 'image/webp', isAnimated: animated, width: 512, height: 512, audioMessage: { ...a.audioMessage, mimetype: 'audio/ogg; codecs=opus', seconds, ptt: false } }
-  await sock.relayMessage(jid, { audioStickerMessage: { message: { stickerMessage } } }, { messageId: newId() })
+  const msgId = newId()
+  await sock.relayMessage(jid, { audioStickerMessage: { message: { stickerMessage } } }, { messageId: msgId })
+  // Cache OGG agar .tomp3 bisa ambil audio nanti
+  if (audioOggCache.size >= AUDIO_OGG_CACHE_MAX) audioOggCache.delete(audioOggCache.keys().next().value)
+  audioOggCache.set(msgId, ogg)
 }
 
 const sndQueues = new Map()
@@ -668,22 +687,29 @@ function sndDescribe(message) {
   }
   return null
 }
+
+// FIX BUG 4: Simpan origMsg & stanzaId agar sndLoad bisa cari audioMessage di tempat aslinya
 function sndTarget(m) {
   const own = sndDescribe(m.message)
-  if (own) return { ...own, dl: { key: m.key, message: unwrap(m.message) || m.message } }
+  if (own) return { ...own, dl: { key: m.key, message: unwrap(m.message) || m.message }, origMsg: m.message }
   const ci = sndContext(m.message)
   const q = ci?.quotedMessage
   const d = q && sndDescribe(q)
   if (!d) return null
-  return { ...d, dl: { key: { remoteJid: m.key.remoteJid, id: ci.stanzaId, participant: ci.participant, fromMe: false }, message: unwrap(q) || q } }
+  return {
+    ...d,
+    dl: { key: { remoteJid: m.key.remoteJid, id: ci.stanzaId, participant: ci.participant, fromMe: false }, message: unwrap(q) || q },
+    origMsg: q,
+    stanzaId: ci.stanzaId
+  }
 }
+
 function sndQuotedText(m) {
   const q = sndContext(m.message)?.quotedMessage
   const x = q && (unwrap(q) || q)
   return x ? x.conversation || x.extendedTextMessage?.text || x.imageMessage?.caption || x.videoMessage?.caption || '' : ''
 }
 
-// Cari audioMessage di mana pun di dalam pesan stiker (stiker audio)
 const sndFindAudio = (o, d = 0) => {
   if (!o || typeof o !== 'object' || d > 6) return null
   if (o.audioMessage && typeof o.audioMessage === 'object') return o.audioMessage
@@ -694,20 +720,35 @@ const sndFindAudio = (o, d = 0) => {
   }
   return null
 }
+
+// FIX BUG 4: Cari audioMessage di banyak tempat; fallback ke audioOggCache untuk stiker buatan bot
 async function sndLoad(sock, target) {
   const download = (dl) => baileys.downloadMediaMessage(dl, 'buffer', {}, { logger: sndLogger, reuploadRequest: sock.updateMediaMessage })
   const out = { type: target.type, animated: !!target.animated, buf: await download(target.dl) }
   if (target.type === 'sticker') {
-    const am = sndFindAudio(target.dl.message)
+    // Coba 1: dari dl.message (sudah di-unwrap)
+    let am = sndFindAudio(target.dl.message)
+    // Coba 2: dari pesan asli sebelum di-unwrap (origMsg)
+    if (!am && target.origMsg) am = sndFindAudio(target.origMsg)
     if (am) {
       try { out.audioBuf = await download({ key: target.dl.key, message: { audioMessage: am } }) }
       catch (e) { console.error('unduh audio stiker gagal |', e?.message || e) }
-    } else {
+    }
+    // Coba 3: fallback ke cache OGG yang disimpan saat bot kirim stiker
+    if (!out.audioBuf) {
+      const lookupId = target.stanzaId || target.dl.key?.id
+      if (lookupId && audioOggCache.has(lookupId)) {
+        out.audioBuf = audioOggCache.get(lookupId)
+        console.log('audio stiker dari cache OGG | id:', lookupId)
+      }
+    }
+    if (!out.audioBuf) {
       console.log('audio stiker tidak ketemu | keys:', JSON.stringify(Object.keys(target.dl.message || {})), JSON.stringify(Object.keys(target.dl.message?.stickerMessage || {})))
     }
   }
   return out
 }
+
 function sndFriendly(e) {
   const t = String(e?.message || e)
   if (/Link foto TikTok gagal/i.test(t)) return t
@@ -747,7 +788,8 @@ async function sndStickerFrames(buf, dir) {
   return lf
 }
 
-// Live Photo = Motion Photo (JPEG + video kecil di dalamnya)
+// FIX BUG 3: sndLiveFrom tetap ada tapi tidak dipakai lagi untuk .tolive
+// (WhatsApp strip XMP metadata dari JPEG, jadi motion photo tidak bisa gerak)
 function sndMotionPhoto(jpg, mp4) {
   const xmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="${mp4.length}" GCamera:MicroVideoPresentationTimestampUs="0"/></rdf:RDF></x:xmpmeta>`
   const body = Buffer.concat([Buffer.from('http://ns.adobe.com/xap/1.0/\0', 'latin1'), Buffer.from(xmp, 'utf8')])
@@ -760,6 +802,8 @@ async function sndLiveFrom(dir, mp4) {
   return sndMotionPhoto(fs.readFileSync(jpg), fs.readFileSync(mp4))
 }
 
+// FIX BUG 3: .tolive kembalikan mp4 langsung (bukan motion photo JPEG)
+// sehingga dikirim sebagai video pendek 3 detik — ini yang bisa "gerak"
 async function sndConvert(cmd, media) {
   const { type, buf, animated, audioBuf } = media
   return sndWithTmp(async (dir) => {
@@ -806,7 +850,8 @@ async function sndConvert(cmd, media) {
       const gif = cmd === 'togif'
       const live = cmd === 'tolive'
       await sndRun(['-y', '-t', live ? '3' : gif ? '15' : '120', '-i', med, '-map', '0:v:0', ...(gif || !aud ? ['-an'] : ['-map', '0:a:0', '-c:a', 'aac']), '-vf', SND_EVEN, ...SND_VENC, out])
-      if (live) return { kind: 'live', buf: await sndLiveFrom(dir, out) }
+      // FIX BUG 3: kembalikan mp4 langsung, bukan motion photo JPEG
+      if (live) return { kind: 'live', buf: fs.readFileSync(out) }
       return { kind: gif ? 'gif' : 'video', buf: fs.readFileSync(out) }
     }
 
@@ -822,7 +867,8 @@ async function sndConvert(cmd, media) {
     const audLen = useAud ? (await sndProbe(aud)).seconds : 0
     const secs = live ? 3 : useAud ? Math.min(60, Math.max(1, audLen)) : cmd === 'togif' ? 4 : 3
     await sndRun(['-y', ...(moving ? ['-stream_loop', '-1'] : ['-loop', '1']), '-i', vis, ...(useAud ? ['-i', aud] : []), '-t', String(secs), '-map', '0:v:0', ...(useAud ? ['-map', '1:a:0', '-c:a', 'aac'] : ['-an']), '-vf', SND_EVEN, ...SND_VENC, out])
-    if (live) return { kind: 'live', buf: await sndLiveFrom(dir, out) }
+    // FIX BUG 3: kembalikan mp4 langsung, bukan motion photo JPEG
+    if (live) return { kind: 'live', buf: fs.readFileSync(out) }
     return { kind: cmd === 'togif' ? 'gif' : 'video', buf: fs.readFileSync(out) }
   })
 }
@@ -844,7 +890,7 @@ async function sndEnsureFont() {
   return (sndFontPath = dest)
 }
 
-const BRAT_BG = '#ffffff' // ganti '#8ACE00' kalau mau hijau brat asli
+const BRAT_BG = '#ffffff'
 
 async function sndBrat(text, animated) {
   let C, sharp
@@ -871,7 +917,6 @@ async function sndBrat(text, animated) {
   let lines = wrap()
   while (size > 24 && (lines.length * size * 1.1 > S - 2 * pad || lines.some((l) => ctx.measureText(l.join(' ')).width > maxW))) { size -= 4; lines = wrap() }
 
-  // posisi tiap kata (rata kiri-kanan, baris terakhir rapat)
   const pos = []
   lines.forEach((l, li) => {
     const y = pad + size * 0.85 + li * size * 1.1
@@ -891,14 +936,13 @@ async function sndBrat(text, animated) {
 
   if (!animated) return sharp(await render(pos.length)).webp({ quality: 90 }).toBuffer()
 
-  // bratvid: kata muncul satu-satu dari atas ke bawah
   return sndWithTmp(async (dir) => {
     const n = pos.length
     const nm = (i) => `f${String(i).padStart(3, '0')}.png`
     for (let i = 1; i <= n; i++) fs.writeFileSync(sndPath.join(dir, nm(i)), await render(i))
     for (let i = n + 1; i <= n + 6; i++) fs.copyFileSync(sndPath.join(dir, nm(n)), sndPath.join(dir, nm(i)))
     const out = sndPath.join(dir, 'brat.webp')
-    await sndRun(['-y', '-framerate', '3', '-i', sndPath.join(dir, 'f%03d.png'), '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60', '-loop', '0', '-vsync', '0', out])
+    await sndRun(['-y', '-framerate', '3', '-i', sndPath.join(dir, 'f%03d.png'), '-c:v', 'libwebp', '-lossless', '0', '-q:v', '60', '-loop', '0', out])
     return fs.readFileSync(out)
   })
 }
@@ -919,7 +963,6 @@ const BANU_FILE = sndPath.resolve(DATA_DIR, 'banned-sticker-users.json')
 const bannedUsers = fs.existsSync(BANU_FILE) ? JSON.parse(fs.readFileSync(BANU_FILE)) : {}
 const saveBannedUsers = () => fs.writeFileSync(BANU_FILE, JSON.stringify(bannedUsers))
 
-// Cache stiker yang masuk (untuk dihapus saat .bansticker)
 const stkCache = new Map()
 function rememberSticker(groupId, m, msg) {
   const inner = unwrap(msg) || msg
@@ -1042,7 +1085,6 @@ setInterval(() => {
   for (const [k, v] of sapTikTok) if (now - v.at > 5 * 60 * 1000) sapTikTok.delete(k)
 }, 60000).unref()
 
-// Kirim Paket Stiker WhatsApp (butuh fork @itsliaaa/baileys)
 async function sendPack(sock, groupId, quoted, name, webps) {
   const sharp = require('sharp')
   const f4 = ['./F4iiBot.png', './F4iiBot.jpg', '/data/F4iiBot.png', '/data/F4iiBot.jpg'].find((p) => fs.existsSync(p))
@@ -1107,7 +1149,6 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
   }
   const busy = () => Date.now() - (sndLast.get(key) || 0) < SND_COOLDOWN
 
-  // d10 boleh di mana saja setelah command: ".sa d10 <link>" / ".sa <link> d10"
   const rawArg = text.slice(mt[0].length)
   const fm = /(?:^|\s)d\s?(\d{1,2})(?=\s|$)/i.exec(rawArg)
   const forceSecs = fm ? parseInt(fm[1], 10) : 0
@@ -1231,18 +1272,29 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
       const have = new Set(pack.files.map((f) => f.hash))
       let added = 0, dup = b.dup || 0
       const items = b.stickers || []
+
+      // FIX BUG 1: Lacak stiker baru yang berhasil ditambahkan
+      const newStickers = []
       for (const it of items) {
         if (have.has(it.hash)) { dup++; continue }
         fs.writeFileSync(sndPath.join(dir, it.hash.slice(0, 16) + '.webp'), it.webp)
         fs.writeFileSync(sndPath.join(dir, it.hash.slice(0, 16) + '.ogg'), it.ogg)
         pack.files.push({ hash: it.hash, src: it.src, bytes: it.webp.length + it.ogg.length, at: Date.now() })
         have.add(it.hash)
+        newStickers.push(it)
         added++
       }
       sapSave()
       sapBatch.delete(key)
       await reply(`✅ ${added} stiker audio masuk ke paket:\n*${pack.name.split(' Sticker By')[0]}*` + (dup ? `\n♻️ ${dup} duplikat dilewati` : ''))
 
+      // FIX BUG 1: Kirim setiap stiker audio baru ke chat (bukan hanya preview pack)
+      for (const it of newStickers) {
+        await sndSend(sock, groupId, m, { webp: it.webp, ogg: it.ogg, seconds: it.seconds || 10, animated: !!it.animated })
+          .catch((e) => console.error('kirim stiker sap gagal |', e?.message || e))
+      }
+
+      // Kirim preview paket stiker
       try {
         const webps = pack.files.map((f) => sndPath.join(dir, f.hash.slice(0, 16) + '.webp')).filter((p) => fs.existsSync(p)).map((p) => fs.readFileSync(p))
         await sendPack(sock, groupId, m, pack.name, webps)
@@ -1361,7 +1413,9 @@ async function handleStickerSuite(sock, m, groupId, text, isPrivate = false) {
       if (out.kind === 'image') await sock.sendMessage(groupId, { image: out.buf }, q)
       else if (out.kind === 'video') await sock.sendMessage(groupId, { video: out.buf, mimetype: 'video/mp4' }, q)
       else if (out.kind === 'gif') await sock.sendMessage(groupId, { video: out.buf, mimetype: 'video/mp4', gifPlayback: true }, q)
-      else if (out.kind === 'live') await sock.sendMessage(groupId, { image: out.buf, mimetype: 'image/jpeg', caption: '📸 Live Photo' }, q)
+      // FIX BUG 3: .tolive dikirim sebagai video pendek 3 detik, bukan JPEG motion photo
+      // (WhatsApp strip XMP metadata dari JPEG sehingga foto tidak bergerak sama sekali)
+      else if (out.kind === 'live') await sock.sendMessage(groupId, { video: out.buf, mimetype: 'video/mp4' }, q)
       else if (out.kind === 'audio') await sock.sendMessage(groupId, { audio: out.buf, mimetype: 'audio/mpeg' }, q)
       else await sock.sendMessage(groupId, { audio: out.buf, mimetype: 'audio/ogg; codecs=opus', ptt: true }, q)
     })
