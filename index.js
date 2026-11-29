@@ -1612,5 +1612,6 @@ async function start() {
     } catch (e) { console.error('Error anti kudeta:', e?.message || e) }
   })
 }
-
+const http = require('http')
+http.createServer((req, res) => res.end('ok')).listen(process.env.PORT || 3000)
 start()
