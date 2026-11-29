@@ -1,12 +1,13 @@
 {
-  "name": "wa-antilink-bot",
+  "name": "f4ii-bot",
   "version": "1.0.0",
   "main": "index.js",
   "scripts": { "start": "node index.js" },
-  "engines": { "node": ">=20" },
   "dependencies": {
-    "@whiskeysockets/baileys": "latest",
+    "@itsliaaa/baileys": "latest",
+    "@napi-rs/canvas": "^0.1.65",
     "ffmpeg-static": "^5.2.0",
-    "pino": "^9.0.0"
+    "pino": "^9.0.0",
+    "sharp": "^0.33.5"
   }
 }
